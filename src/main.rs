@@ -1,0 +1,2466 @@
+//! Markdown Editor (mdedit): 폴더 안의 Markdown 문서를 자기 창에 렌더링해 보여 주고 고칠 수 있는 네이티브 편집기.
+//!
+//! 실행: `mdedit.exe [폴더|파일.md]`. 폴더나 .md 파일을 exe나 열린 창에 끌어다 놓아도 된다.
+//! 보여 줄 폴더는 받은 위치(없으면 exe가 있는 곳)에서 위로 올라가며 wiki/나 CLAUDE.md가 있는 폴더.
+//!
+//! 단축키: Ctrl+E 편집/보기, Ctrl+S 저장, Ctrl+K 또는 `[[` 링크 넣기, Ctrl+N 새 문서, Ctrl+O 열기,
+//! Ctrl+Enter 미리보기에서도 줄이 바뀌는 줄바꿈(`\`),
+//! Alt+←/→ 뒤로/앞으로.
+//!
+//! 이미지: 한 줄에 혼자 있는 `![설명](경로)`는 직접 그린다(로컬·웹). 크기는 `![설명|300](..)`(비율 유지)나
+//! `![설명|300x150](..)`로 적고, 편집 화면 미리보기에서 손잡이를 끌어 바꾼다. 이미지 파일을 끌어다 놓으면 넣는다.
+//!
+//! 왼쪽 목록 우클릭: 새 문서, 새 폴더, 이름 바꾸기, 탐색기에서 보기, 삭제(확인 후 휴지통).
+//! 이름 바꾸기(F2)와 새 폴더는 탐색기처럼 목록에서 제자리 입력한다 (Enter 확정, Esc 취소).
+//! 목록 조작도 탐색기를 따른다: 클릭은 선택, 화살표 클릭·더블클릭은 펼침/접힘,
+//! 방향키로 이동(↑↓)과 펼침/접힘(←→), Enter로 열기, Delete로 삭제.
+//!
+//! 화면 문구는 한국어·영어 두 가지다 (`lang.rs`). 처음에는 Windows 표시 언어를 따르고, 설정에서 바꾼다.
+//!
+//! 빌드: `cargo build --release` (MSVC 툴체인) → target/release/mdedit.exe
+//! 테스트: `cargo test`
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+#[macro_use]
+mod lang;
+mod doc;
+#[cfg(debug_assertions)]
+mod selftest;
+
+use doc::{Link, Segment};
+use lang::tr;
+use eframe::egui;
+use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+fn app_title() -> &'static str {
+    "Markdown Editor"
+}
+const MAX_DOC_WIDTH: f32 = 860.0;
+/// 링크한 문서가 없을 때 쓰는 문구 (오류가 아니라 아직 없는 문서라는 뜻)
+fn missing_label() -> &'static str {
+    tr("아직 없는 문서 (삭제됐거나 아직 작성되지 않음)", "Not created yet (deleted or not written)")
+}
+const EDITOR_ID: &str = "mdedit-editor";
+/// 편집·미리보기 영역 각각의 최소 폭
+const MIN_PANE: f32 = 240.0;
+/// 두 영역 사이 경계선(끌 수 있는 부분)의 폭
+const SPLIT_HANDLE: f32 = 8.0;
+/// 끌어서 줄일 수 있는 이미지의 최소 폭
+const MIN_IMAGE: f32 = 40.0;
+/// 이미지 오른쪽 아래 크기 조절 손잡이의 한 변
+const IMAGE_HANDLE: f32 = 14.0;
+/// 끌어서 늘릴 수 있는 이미지의 최대 높이
+/// 목록에서 한 단계 들여쓰는 폭
+const TREE_INDENT: f32 = 16.0;
+const MAX_IMAGE_HEIGHT: f32 = 4000.0;
+
+/// 이미지 크기 조절 손잡이
+#[derive(Clone, Copy, PartialEq)]
+enum Grip {
+    /// 오른쪽 아래 모서리: 지금 비율을 유지한다
+    Corner,
+    /// 오른쪽 변: 가로만
+    Right,
+    /// 아래쪽 변: 세로만
+    Bottom,
+}
+
+fn main() -> eframe::Result {
+    // 저장된 설정을 읽기 전까지는 시스템 언어를 쓴다 (창 제목)
+    lang::set(lang::system());
+    let target = std::env::args_os().nth(1).map(PathBuf::from);
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(app_title())
+            .with_inner_size([1200.0, 800.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+    eframe::run_native("mdedit", options, Box::new(move |cc| Ok(Box::new(Viewer::new(cc, target)))))
+}
+
+/// 저장하지 않은 변경이 있을 때 확인을 거치는 동작
+#[derive(Clone)]
+enum Action {
+    Navigate(String),
+    History(isize),
+    OpenTarget(PathBuf),
+    ExitEdit,
+    Close,
+}
+
+/// 링크 찾기 창
+struct Picker {
+    query: String,
+    /// 링크로 바꿀 글자 구간 (`[[` 또는 선택 영역)
+    range: (usize, usize),
+    /// 선택해 둔 글자. 있으면 링크 이름이 된다
+    label: String,
+    sel: usize,
+    focus: bool,
+}
+
+/// 새 문서 창
+struct NewDocForm {
+    intro: Option<String>,
+    folder: String,
+    name: String,
+    use_template: bool,
+    error: Option<String>,
+    focus: bool,
+}
+
+/// 가져오기 창
+struct ImportForm {
+    sources: Vec<PathBuf>,
+    folder: String,
+    error: Option<String>,
+}
+
+/// 왼쪽 목록에서 고른 동작 (경로는 루트 기준, 최상위는 빈 문자열)
+enum TreeCmd {
+    Open(String),
+    NewDoc(String),
+    NewFolder(String),
+    Reveal(String),
+    /// (경로, 폴더인지)
+    Rename(String, bool),
+    Delete(String, bool),
+}
+
+/// 목록에서 제자리로 이름을 고치는 중인 항목 (탐색기의 이름 바꾸기와 같은 방식)
+struct NameForm {
+    /// 이름을 바꿀 대상 (루트 기준 경로)
+    target: String,
+    is_dir: bool,
+    name: String,
+    error: Option<String>,
+    focus: bool,
+    /// 방금 '새 폴더'로 만든 폴더인지
+    created: bool,
+}
+
+/// 목록을 그리는 동안 주고받는 것
+struct TreeView<'a> {
+    current: &'a str,
+    /// 선택한 항목 (경로, 폴더인지)
+    selected: Option<(&'a str, bool)>,
+    /// 방향키가 목록으로 가는 상태인지 (아니면 선택을 흐리게 그린다)
+    focus: bool,
+    open: &'a HashSet<String>,
+    /// 찾는 중이라 모든 폴더를 펼쳐 보이는지
+    all_open: bool,
+    /// 열린 문서가 보이도록 스크롤할지
+    reveal: bool,
+    scroll_to_selected: bool,
+    cmd: Option<TreeCmd>,
+    select: Option<(String, bool)>,
+    /// 접거나 펼칠 폴더
+    toggle: Option<String>,
+    /// 목록 안을 눌렀는지
+    clicked: bool,
+    /// 우클릭 메뉴가 떠 있는지
+    menu_open: bool,
+    rename: Option<NameForm>,
+    /// 제자리 이름 입력이 끝났으면 `Some(확정인지)`
+    rename_done: Option<bool>,
+}
+
+/// 삭제 확인 창
+struct DeleteForm {
+    path: String,
+    is_dir: bool,
+    file_count: usize,
+    /// 이것을 링크하고 있는 문서
+    linked: Vec<String>,
+    /// 지우면 저장하지 않은 변경이 사라지는지
+    unsaved: bool,
+    error: Option<String>,
+}
+
+/// 프로젝트 폴더 밖의 이미지를 넣을 때 어떻게 할지 (설정)
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum OutsideImage {
+    /// 매번 묻는다
+    Ask,
+    /// 묻지 않고 프로젝트로 복사한다
+    Copy,
+    /// 묻지 않고 원래 경로로 링크한다
+    Keep,
+}
+
+impl OutsideImage {
+    fn key(self) -> &'static str {
+        match self {
+            OutsideImage::Ask => "ask",
+            OutsideImage::Copy => "copy",
+            OutsideImage::Keep => "keep",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        match key {
+            "copy" => OutsideImage::Copy,
+            "keep" => OutsideImage::Keep,
+            _ => OutsideImage::Ask,
+        }
+    }
+}
+
+/// 프로젝트 밖 이미지를 어떻게 넣을지 묻는 창
+struct ImageForm {
+    /// 넣을 이미지 전부 (프로젝트 안의 것도 포함, 넣는 순서)
+    paths: Vec<PathBuf>,
+    /// 그중 프로젝트 밖에 있는 것 (보여 주기용)
+    outside: Vec<String>,
+    /// 복사할 폴더 (프로젝트 기준)
+    folder: String,
+    remember: bool,
+    error: Option<String>,
+}
+
+struct Viewer {
+    root: PathBuf,
+    files: Vec<String>,
+    /// 목록에 함께 보여 줄 빈 폴더
+    empty_dirs: Vec<String>,
+    /// 목록에서 한 번 펼쳐 보여 줄 경로
+    expand: Option<String>,
+    /// 펼쳐 둔 폴더 (루트 기준 경로)
+    open_dirs: HashSet<String>,
+    /// 지난 실행에서 저장해 둔 (루트, 펼쳐 둔 폴더)
+    saved_open: Option<(String, HashSet<String>)>,
+    /// 목록에서 선택한 항목 (경로, 폴더인지)
+    selected: Option<(String, bool)>,
+    /// 방향키가 목록으로 가는 상태인지
+    tree_focus: bool,
+    /// 선택한 항목이 보이도록 목록을 한 번 스크롤할지
+    scroll_to_selected: bool,
+    /// 위쪽 줄 오른쪽(버튼·알림)이 차지한 폭. 전체 경로를 줄일 때 쓴다.
+    top_right_w: f32,
+    tree: doc::Dir,
+    sig: u64,
+    titles: HashMap<String, String>,
+
+    current: Option<String>,
+    history: Vec<String>,
+    hist_idx: usize,
+    mtime: Option<SystemTime>,
+    /// 디스크에 있는 현재 문서 (줄바꿈은 \n으로 맞춤)
+    source: String,
+    crlf: bool,
+
+    frontmatter: doc::Frontmatter,
+    segments: Vec<Segment>,
+    /// 본문(프론트매터 뒤)이 원문의 몇 번째 줄에서 시작하는지
+    body_line0: usize,
+    broken: Vec<String>,
+    rendered_hash: u64,
+    error: Option<String>,
+    /// 위쪽 줄 알림 (문구, 오류인지)
+    notice: Option<(String, bool)>,
+
+    editing: bool,
+    buffer: String,
+    /// 저장하지 않은 변경이 있는데 파일이 밖에서 바뀜
+    conflict: bool,
+    cursor: Option<(usize, usize)>,
+    set_cursor: Option<usize>,
+    focus_editor: bool,
+    edit_after_nav: Option<String>,
+
+    confirm: Option<Action>,
+    picker: Option<Picker>,
+    new_doc: Option<NewDocForm>,
+    import: Option<ImportForm>,
+    image_form: Option<ImageForm>,
+    name_form: Option<NameForm>,
+    delete_form: Option<DeleteForm>,
+    settings_open: bool,
+    allow_close: bool,
+
+    /// 끌어서 크기를 바꾸는 중인 이미지 (본문 줄, 크기)
+    resizing: Option<(usize, egui::Vec2)>,
+    /// 이번 프레임에 확정된 크기 변경 (본문 줄, 크기. `None`이면 원본 크기로)
+    resized: Option<(usize, doc::ImageSize)>,
+    outside_image: OutsideImage,
+    /// 이미지를 복사할 폴더 (문서가 있는 폴더 기준)
+    image_folder: String,
+    image_folder_draft: String,
+
+    /// 설정에서 고른 언어 (시스템 기본 / 한국어 / English)
+    lang_choice: lang::Choice,
+    filter: String,
+    dark: bool,
+    /// 편집 화면에서 편집 영역이 차지하는 비율 (0~1)
+    split: f32,
+    cache: CommonMarkCache,
+    last_poll: Instant,
+    reveal_current: bool,
+    scroll_to_top: bool,
+    last_title: String,
+}
+
+impl Viewer {
+    fn new(cc: &eframe::CreationContext<'_>, target: Option<PathBuf>) -> Self {
+        setup_fonts(&cc.egui_ctx);
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        let dark = cc
+            .storage
+            .and_then(|s| s.get_string("theme"))
+            .map(|t| t == "dark")
+            .unwrap_or_else(|| cc.egui_ctx.theme() == egui::Theme::Dark);
+        cc.egui_ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+
+        let split = cc.storage.and_then(|s| s.get_string("split")).and_then(|s| s.parse().ok()).unwrap_or(0.5);
+
+        let outside_image = OutsideImage::from_key(&cc.storage.and_then(|s| s.get_string("outside_image")).unwrap_or_default());
+        let image_folder = cc
+            .storage
+            .and_then(|s| s.get_string("image_folder"))
+            .and_then(|f| doc::validate_folder(&f).ok())
+            .unwrap_or_else(|| "images".into());
+
+        let saved_open = cc.storage.and_then(|s| Some((s.get_string("tree_root")?, s.get_string("tree_open")?.lines().map(String::from).collect())));
+
+        let lang_choice = lang::Choice::from_key(&cc.storage.and_then(|s| s.get_string("lang")).unwrap_or_default());
+        lang::set(lang_choice.resolve());
+
+        let mut v = Viewer {
+            root: PathBuf::new(),
+            files: Vec::new(),
+            empty_dirs: Vec::new(),
+            expand: None,
+            open_dirs: HashSet::new(),
+            saved_open,
+            selected: None,
+            tree_focus: false,
+            scroll_to_selected: false,
+            top_right_w: 0.0,
+            tree: doc::Dir::default(),
+            sig: 0,
+            titles: HashMap::new(),
+            current: None,
+            history: Vec::new(),
+            hist_idx: 0,
+            mtime: None,
+            source: String::new(),
+            crlf: false,
+            frontmatter: Vec::new(),
+            segments: Vec::new(),
+            body_line0: 0,
+            broken: Vec::new(),
+            rendered_hash: 0,
+            error: None,
+            notice: None,
+            editing: false,
+            buffer: String::new(),
+            conflict: false,
+            cursor: None,
+            set_cursor: None,
+            focus_editor: false,
+            edit_after_nav: None,
+            confirm: None,
+            picker: None,
+            new_doc: None,
+            import: None,
+            image_form: None,
+            name_form: None,
+            delete_form: None,
+            settings_open: false,
+            allow_close: false,
+            resizing: None,
+            resized: None,
+            outside_image,
+            image_folder_draft: image_folder.clone(),
+            image_folder,
+            lang_choice,
+            filter: String::new(),
+            dark,
+            split,
+            cache: CommonMarkCache::default(),
+            last_poll: Instant::now(),
+            reveal_current: true,
+            scroll_to_top: true,
+            last_title: String::new(),
+        };
+        let start = target.unwrap_or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| PathBuf::from("."))
+        });
+        v.open_target(&start);
+        v
+    }
+
+    // ------------------------------------------------------------------
+    // 문서 열기·이동
+
+    fn is_dirty(&self) -> bool {
+        self.editing && self.buffer != self.source
+    }
+
+    /// 저장하지 않은 변경이 있으면 먼저 묻고, 없으면 바로 한다.
+    fn request(&mut self, action: Action) {
+        if self.is_dirty() {
+            self.confirm = Some(action);
+        } else {
+            self.perform(action);
+        }
+    }
+
+    fn perform(&mut self, action: Action) {
+        match action {
+            Action::Navigate(p) => self.navigate(p),
+            Action::History(d) => self.go_history(d),
+            Action::OpenTarget(p) => self.open_target(&p),
+            Action::ExitEdit => {
+                self.editing = false;
+                self.conflict = false;
+                self.buffer.clear();
+                self.render_source();
+            }
+            Action::Close => self.allow_close = true,
+        }
+    }
+
+    /// 폴더나 .md 파일을 연다. 파일이면 그 파일이 든 프로젝트를 루트로 삼고 그 문서를 보여 준다.
+    fn open_target(&mut self, target: &Path) {
+        let target = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        let (root, file) = if target.is_file() {
+            if !target.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
+                self.notice = Some((trf!(".md 파일이 아닙니다: {}", "Not an .md file: {}", target.display()), true));
+                return;
+            }
+            (doc::find_root(target.parent().unwrap_or(&target)), Some(target.clone()))
+        } else if target.is_dir() {
+            (doc::find_root(&target), None)
+        } else {
+            self.notice = Some((trf!("열 수 없습니다: {}", "Cannot open: {}", target.display()), true));
+            return;
+        };
+        if self.root != root {
+            // 지난번에 같은 폴더를 열었으면 그때 펼쳐 둔 대로, 아니면 wiki만 펼친다
+            let key = root.to_string_lossy();
+            self.open_dirs = match &self.saved_open {
+                Some((r, set)) if *r == key => set.clone(),
+                _ => HashSet::from(["wiki".to_string()]),
+            };
+            self.selected = None;
+        }
+        self.root = root;
+        self.history.clear();
+        self.hist_idx = 0;
+        self.current = None;
+        self.rescan();
+
+        let first = file
+            .and_then(|f| f.strip_prefix(&self.root).ok().map(|r| r.to_string_lossy().replace('\\', "/")))
+            .or_else(|| self.files.iter().find(|f| *f == "wiki/index.md").cloned())
+            .or_else(|| self.files.first().cloned());
+        match first {
+            Some(f) => self.navigate(f),
+            None => {
+                self.segments.clear();
+                self.frontmatter.clear();
+                self.editing = false;
+                self.error = Some(tr("md 파일이 없습니다.", "No md files here.").into());
+            }
+        }
+    }
+
+    fn rescan(&mut self) {
+        self.files = doc::list_md(&self.root);
+        self.empty_dirs = doc::list_empty_dirs(&self.root);
+        self.tree = doc::build_tree_with(&self.files, &self.empty_dirs);
+        self.sig = tree_signature(&self.root, &self.files, &self.empty_dirs);
+        self.titles = self
+            .files
+            .iter()
+            .filter_map(|f| {
+                let text = std::fs::read_to_string(self.root.join(f)).ok()?;
+                Some((f.clone(), doc::first_heading(&text)?))
+            })
+            .collect();
+    }
+
+    /// 새 문서로 이동하고 방문 기록에 남긴다.
+    fn navigate(&mut self, path: String) {
+        if self.current.as_deref() == Some(path.as_str()) {
+            self.check_edit_after_nav();
+            return;
+        }
+        self.history.truncate(self.hist_idx + usize::from(!self.history.is_empty()));
+        self.history.push(path.clone());
+        self.hist_idx = self.history.len() - 1;
+        self.show_doc(path);
+    }
+
+    fn go_history(&mut self, delta: isize) {
+        let idx = self.hist_idx as isize + delta;
+        if idx >= 0 && (idx as usize) < self.history.len() {
+            self.hist_idx = idx as usize;
+            self.show_doc(self.history[self.hist_idx].clone());
+        }
+    }
+
+    fn show_doc(&mut self, path: String) {
+        self.selected = Some((path.clone(), false));
+        self.current = Some(path);
+        self.conflict = false;
+        self.load_current();
+        self.cache = CommonMarkCache::default();
+        self.reveal_current = true;
+        self.scroll_to_top = true;
+        self.notice = None;
+        self.check_edit_after_nav();
+    }
+
+    fn check_edit_after_nav(&mut self) {
+        if self.edit_after_nav.is_some() && self.edit_after_nav == self.current {
+            self.edit_after_nav = None;
+            self.start_edit();
+        }
+    }
+
+    /// 현재 문서를 디스크에서 다시 읽는다. 편집 중이면 편집 내용도 디스크 내용으로 바꾼다.
+    fn load_current(&mut self) {
+        let Some(cur) = self.current.clone() else { return };
+        let full = self.root.join(&cur);
+        self.mtime = std::fs::metadata(&full).and_then(|m| m.modified()).ok();
+        match std::fs::read(&full) {
+            Ok(bytes) => {
+                let (text, crlf) = doc::normalize_newlines(&String::from_utf8_lossy(&bytes));
+                self.source = text;
+                self.crlf = crlf;
+                self.error = None;
+            }
+            Err(e) => {
+                self.source.clear();
+                self.error = Some(trf!("읽을 수 없습니다: {cur} ({e})", "Cannot read: {cur} ({e})"));
+                self.editing = false;
+            }
+        }
+        if self.editing {
+            self.buffer = self.source.clone();
+        }
+        self.render_source();
+    }
+
+    fn render_source(&mut self) {
+        let text = std::mem::take(&mut self.source);
+        self.render_text(&text);
+        self.source = text;
+    }
+
+    /// 본문을 미리보기용 조각으로 나눈다. 내용이 같으면 다시 하지 않는다.
+    fn render_text(&mut self, text: &str) {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        self.current.hash(&mut h);
+        self.files.len().hash(&mut h);
+        let hash = h.finish();
+        if hash == self.rendered_hash {
+            return;
+        }
+        self.rendered_hash = hash;
+        let cur = self.current.clone().unwrap_or_default();
+        let (fm, body) = doc::split_frontmatter(text);
+        self.frontmatter = fm;
+        self.body_line0 = text[..text.len() - body.len()].matches('\n').count();
+        self.segments = doc::split_segments(body);
+        self.broken = doc::link_targets(body)
+            .into_iter()
+            .filter_map(|t| match doc::resolve_link(&cur, &t) {
+                Link::Doc(p) if !self.files.contains(&p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        self.broken.sort();
+        self.broken.dedup();
+    }
+
+    /// 1초마다 파일 목록과 현재 문서가 바뀌었는지 본다.
+    fn poll(&mut self) {
+        if self.last_poll.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_poll = Instant::now();
+        let files = doc::list_md(&self.root);
+        let sig = tree_signature(&self.root, &files, &doc::list_empty_dirs(&self.root));
+        if sig != self.sig {
+            self.rescan();
+            self.rendered_hash = 0;
+            if !self.editing {
+                self.render_source();
+            }
+        }
+        if let Some(cur) = &self.current {
+            let m = std::fs::metadata(self.root.join(cur)).and_then(|m| m.modified()).ok();
+            if m != self.mtime {
+                if self.is_dirty() {
+                    self.conflict = true;
+                } else {
+                    self.load_current();
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 편집
+
+    fn start_edit(&mut self) {
+        if self.current.is_none() || self.error.is_some() {
+            return;
+        }
+        self.editing = true;
+        self.conflict = false;
+        self.buffer = self.source.clone();
+        self.focus_editor = true;
+    }
+
+    /// 저장한다. 밖에서 바뀐 파일은 `force` 없이는 덮어쓰지 않는다.
+    fn save(&mut self, force: bool) -> bool {
+        let Some(cur) = self.current.clone() else { return false };
+        if !self.editing {
+            return true;
+        }
+        let full = self.root.join(&cur);
+        let disk = std::fs::metadata(&full).and_then(|m| m.modified()).ok();
+        if disk != self.mtime && !force {
+            self.conflict = true;
+            return false;
+        }
+        match doc::atomic_write(&full, &doc::to_disk(&self.buffer, self.crlf)) {
+            Ok(()) => {
+                self.source = self.buffer.clone();
+                self.mtime = std::fs::metadata(&full).and_then(|m| m.modified()).ok();
+                self.conflict = false;
+                self.notice = Some((tr("저장했습니다", "Saved").into(), false));
+                if let Some(h) = doc::first_heading(&self.source) {
+                    self.titles.insert(cur, h);
+                }
+                true
+            }
+            Err(e) => {
+                self.notice = Some((trf!("저장하지 못했습니다: {e}", "Could not save: {e}"), true));
+                false
+            }
+        }
+    }
+
+    /// `selection`이 참이면 구간의 글자를 링크 이름으로 쓴다 (`[[`로 열 때는 거짓).
+    fn open_picker(&mut self, range: (usize, usize), selection: bool) {
+        let label = if selection { doc::char_slice(&self.buffer, range.0, range.1).to_string() } else { String::new() };
+        self.picker = Some(Picker { query: String::new(), range, label, sel: 0, focus: true });
+    }
+
+    fn insert_link(&mut self, target: &str) {
+        let Some(p) = self.picker.take() else { return };
+        let cur = self.current.clone().unwrap_or_default();
+        let text = if p.label.trim().is_empty() {
+            self.titles.get(target).cloned().unwrap_or_else(|| doc::file_stem(target).to_string())
+        } else {
+            p.label.clone()
+        };
+        let link = doc::make_link(&text, &cur, target);
+        let after = doc::replace_chars(&mut self.buffer, p.range.0, p.range.1, &link);
+        self.set_cursor = Some(after);
+    }
+
+    fn open_new_doc(&mut self, folder: &str, name: &str, intro: Option<String>) {
+        self.new_doc = Some(NewDocForm {
+            intro,
+            folder: folder.to_string(),
+            name: name.to_string(),
+            use_template: true,
+            error: None,
+            focus: true,
+        });
+    }
+
+    fn create_doc(&mut self) {
+        let Some(form) = self.new_doc.as_mut() else { return };
+        let result = (|| -> Result<String, String> {
+            let folder = doc::validate_folder(&form.folder)?;
+            let name = doc::validate_name(&form.name)?;
+            let dir = self.root.join(&folder);
+            std::fs::create_dir_all(&dir).map_err(|e| trf!("폴더를 만들 수 없습니다: {e}", "Cannot create folder: {e}"))?;
+            let path = dir.join(&name);
+            let template = dir.join("_template.md");
+            let content = if form.use_template && template.is_file() {
+                let t = std::fs::read_to_string(&template).map_err(|e| e.to_string())?;
+                doc::apply_template(&t, &doc::today())
+            } else {
+                format!("# {}\n\n", doc::file_stem(&name))
+            };
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { tr("이미 있는 파일입니다.", "That file already exists.").to_string() } else { e.to_string() })?;
+            f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+            Ok(if folder.is_empty() { name } else { format!("{folder}/{name}") })
+        })();
+        match result {
+            Ok(rel) => {
+                self.new_doc = None;
+                self.rescan();
+                self.edit_after_nav = Some(rel.clone());
+                self.notice = Some((trf!("새 문서를 만들었습니다: {rel}", "Created: {rel}"), false));
+                self.request(Action::Navigate(rel));
+            }
+            Err(e) => form.error = Some(e),
+        }
+    }
+
+    fn pick_open_file(&mut self) {
+        if let Some(p) = rfd::FileDialog::new().add_filter("Markdown", &["md"]).set_directory(&self.root).pick_file() {
+            self.request(Action::OpenTarget(p));
+        }
+    }
+
+    fn pick_open_folder(&mut self) {
+        if let Some(p) = rfd::FileDialog::new().set_directory(&self.root).pick_folder() {
+            self.request(Action::OpenTarget(p));
+        }
+    }
+
+    fn pick_import(&mut self) {
+        if let Some(files) = rfd::FileDialog::new().add_filter("Markdown", &["md"]).set_title(tr("프로젝트로 가져올 md 파일", "md files to import into the project")).pick_files() {
+            let folder = if self.root.join("raw").is_dir() {
+                "raw".to_string()
+            } else {
+                doc::dir_of(self.current.as_deref().unwrap_or("")).to_string()
+            };
+            self.import = Some(ImportForm { sources: files, folder, error: None });
+        }
+    }
+
+    fn do_import(&mut self) {
+        let Some(form) = self.import.as_mut() else { return };
+        let folder = match doc::validate_folder(&form.folder) {
+            Ok(f) => f,
+            Err(e) => {
+                form.error = Some(e);
+                return;
+            }
+        };
+        let dir = self.root.join(&folder);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            form.error = Some(trf!("폴더를 만들 수 없습니다: {e}", "Cannot create folder: {e}"));
+            return;
+        }
+        let root = std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        let (mut copied, mut inside, mut failed) = (Vec::new(), 0, Vec::new());
+        for src in &form.sources {
+            if std::fs::canonicalize(src).is_ok_and(|s| s.starts_with(&root)) {
+                inside += 1;
+                continue;
+            }
+            let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = doc::validate_name(&name).unwrap_or_else(|_| tr("가져온 문서.md", "Imported.md").into());
+            let dest = doc::unique_path(&dir, &name);
+            match std::fs::copy(src, &dest) {
+                Ok(_) => copied.push(dest),
+                Err(e) => failed.push(format!("{name} ({e})")),
+            }
+        }
+        self.import = None;
+        self.rescan();
+        let mut msg = trf!("{}개를 가져왔습니다 ({}/)", "Imported {} file(s) into {}/", copied.len(), if folder.is_empty() { "." } else { &folder });
+        if inside > 0 {
+            msg += &trf!(", 이미 프로젝트 안에 있는 {inside}개는 건너뜀", ", skipped {inside} already in the project");
+        }
+        if !failed.is_empty() {
+            msg += &trf!(", 실패: {}", ", failed: {}", failed.join(", "));
+        }
+        let first = copied.first().and_then(|p| p.strip_prefix(&self.root).ok()).map(|r| r.to_string_lossy().replace('\\', "/"));
+        if let Some(rel) = first {
+            self.request(Action::Navigate(rel));
+        }
+        self.notice = Some((msg, !failed.is_empty()));
+    }
+
+    // ------------------------------------------------------------------
+    // 이미지 넣기
+
+    fn pick_images(&mut self) {
+        if let Some(files) = rfd::FileDialog::new().add_filter(tr("이미지", "Images"), doc::IMAGE_EXTS).set_title(tr("문서에 넣을 이미지", "Images to insert")).pick_files() {
+            self.insert_images(files);
+        }
+    }
+
+    /// 설정의 폴더 이름을 현재 문서 기준으로 풀어 쓴, 이미지를 복사할 폴더 (프로젝트 기준)
+    fn default_image_folder(&self) -> String {
+        let dir = doc::dir_of(self.current.as_deref().unwrap_or(""));
+        [dir, self.image_folder.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
+    }
+
+    /// 이미지 파일을 커서 자리에 넣는다. 프로젝트 밖의 파일은 설정에 따라 묻거나, 복사하거나, 원래 경로로 링크한다.
+    fn insert_images(&mut self, paths: Vec<PathBuf>) {
+        if !self.editing || self.current.is_none() {
+            self.notice = Some((tr("이미지는 편집 모드(Ctrl+E)에서 넣을 수 있습니다.", "Images can be inserted in edit mode (Ctrl+E).").into(), false));
+            return;
+        }
+        let outside: Vec<String> =
+            paths.iter().filter(|p| doc::path_in_root(&self.root, p).is_none()).map(|p| doc::plain_path(p)).collect();
+        let folder = self.default_image_folder();
+        if self.outside_image == OutsideImage::Ask && !outside.is_empty() {
+            self.image_form = Some(ImageForm { paths, outside, folder, remember: false, error: None });
+        } else if let Err(e) = self.place_images(&paths, self.outside_image != OutsideImage::Keep, &folder) {
+            self.notice = Some((e, true));
+        }
+    }
+
+    /// 이미지 링크를 만들어 넣는다. 프로젝트 안의 파일은 상대 경로로 링크하고,
+    /// 밖의 파일은 `copy`면 `folder`(프로젝트 기준)로 복사해 링크하고 아니면 원래 경로로 링크한다.
+    fn place_images(&mut self, paths: &[PathBuf], copy: bool, folder: &str) -> Result<(), String> {
+        let cur = self.current.clone().ok_or(tr("열린 문서가 없습니다.", "No document is open."))?;
+        let folder = doc::validate_folder(folder)?;
+        let dir = self.root.join(&folder);
+        let (mut lines, mut copied, mut failed) = (Vec::new(), 0, Vec::new());
+        for p in paths {
+            let dest = if let Some(rel) = doc::path_in_root(&self.root, p) {
+                doc::relative_path(&cur, &rel)
+            } else if copy {
+                match doc::copy_into(p, &dir) {
+                    Ok((placed, new)) => {
+                        copied += new as usize;
+                        let name = placed.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let rel = if folder.is_empty() { name } else { format!("{folder}/{name}") };
+                        doc::relative_path(&cur, &rel)
+                    }
+                    Err(e) => {
+                        failed.push(format!("{} ({e})", doc::plain_path(p)));
+                        continue;
+                    }
+                }
+            } else {
+                doc::plain_path(p)
+            };
+            let alt = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            lines.push(doc::image_markdown(&alt, &dest));
+        }
+        if !lines.is_empty() {
+            let (a, b) = self.cursor.unwrap_or_else(|| {
+                let n = self.buffer.chars().count();
+                (n, n)
+            });
+            self.set_cursor = Some(doc::insert_block(&mut self.buffer, a, b, &lines.join("\n\n")));
+        }
+        let mut msg = trf!("이미지 {}개를 넣었습니다", "Inserted {} image(s)", lines.len());
+        if copied > 0 {
+            msg += &trf!(" ({copied}개를 {}/ 로 복사)", " (copied {copied} to {}/)", if folder.is_empty() { "." } else { &folder });
+        }
+        if !failed.is_empty() {
+            msg += &trf!(", 복사 실패: {}", ", copy failed: {}", failed.join(", "));
+        }
+        self.notice = Some((msg, !failed.is_empty()));
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // 입력
+
+    fn handle_input(&mut self, ctx: &egui::Context) {
+        let dialog_open = self.confirm.is_some()
+            || self.picker.is_some()
+            || self.new_doc.is_some()
+            || self.import.is_some()
+            || self.image_form.is_some()
+            || self.name_form.is_some()
+            || self.delete_form.is_some()
+            || self.settings_open;
+        let shortcut = |key| egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key);
+        let (hard_break, edit, save, link, new, open) = ctx.input_mut(|i| {
+            (
+                i.consume_shortcut(&shortcut(egui::Key::Enter)),
+                i.consume_shortcut(&shortcut(egui::Key::E)),
+                i.consume_shortcut(&shortcut(egui::Key::S)),
+                i.consume_shortcut(&shortcut(egui::Key::K)),
+                i.consume_shortcut(&shortcut(egui::Key::N)),
+                i.consume_shortcut(&shortcut(egui::Key::O)),
+            )
+        });
+        let (rename, back, fwd, dropped) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::F2),
+                i.pointer.button_pressed(egui::PointerButton::Extra1)
+                    || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft)),
+                i.pointer.button_pressed(egui::PointerButton::Extra2)
+                    || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight)),
+                i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>(),
+            )
+        });
+        if save && self.editing {
+            self.save(false);
+        }
+        if dialog_open {
+            return;
+        }
+        if edit {
+            self.toggle_edit();
+        }
+        if hard_break && self.editing {
+            let (a, b) = self.cursor.unwrap_or_else(|| {
+                let n = self.buffer.chars().count();
+                (n, n)
+            });
+            self.set_cursor = Some(doc::insert_hard_break(&mut self.buffer, a, b));
+        }
+        if link && self.editing {
+            let (a, b) = self.cursor.unwrap_or_else(|| {
+                let n = self.buffer.chars().count();
+                (n, n)
+            });
+            self.open_picker((a.min(b), a.max(b)), true);
+        }
+        if new {
+            let folder = doc::dir_of(self.current.as_deref().unwrap_or("")).to_string();
+            self.open_new_doc(&folder, "", None);
+        }
+        // 목록을 누른 뒤에는 방향키가 목록으로 간다 (글자를 입력하는 중에는 아니다)
+        let tree_keys = self.tree_focus && !ctx.text_edit_focused();
+        if tree_keys {
+            use doc::TreeKey;
+            let moves = [
+                (egui::Key::ArrowUp, TreeKey::Up),
+                (egui::Key::ArrowDown, TreeKey::Down),
+                (egui::Key::ArrowLeft, TreeKey::Left),
+                (egui::Key::ArrowRight, TreeKey::Right),
+                (egui::Key::Home, TreeKey::Home),
+                (egui::Key::End, TreeKey::End),
+            ];
+            let (pressed, enter, delete) = ctx.input_mut(|i| {
+                (
+                    moves.map(|(k, m)| i.consume_key(egui::Modifiers::NONE, k).then_some(m)),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Delete),
+                )
+            });
+            for m in pressed.into_iter().flatten() {
+                self.tree_key(m);
+            }
+            if enter {
+                self.tree_enter();
+            }
+            if delete {
+                if let Some((p, d)) = self.selected.clone() {
+                    self.open_delete(p, d);
+                }
+            }
+        }
+        if rename {
+            // 목록을 쓰는 중이면 선택한 항목, 아니면 열려 있는 문서
+            match self.selected.clone().filter(|_| tree_keys) {
+                Some((p, d)) => self.start_rename(p, d, false),
+                None => {
+                    if let Some(cur) = self.current.clone() {
+                        self.start_rename(cur, false, false);
+                    }
+                }
+            }
+        }
+        if open {
+            self.pick_open_file();
+        }
+        if back {
+            self.request(Action::History(-1));
+        }
+        if fwd {
+            self.request(Action::History(1));
+        }
+        // 이미지 파일을 끌어다 놓으면 문서에 넣고, 그 밖의 것(폴더, .md)은 연다.
+        let images: Vec<PathBuf> = dropped.iter().filter(|p| doc::is_image(p)).cloned().collect();
+        if !images.is_empty() {
+            self.insert_images(images);
+        } else if let Some(p) = dropped.into_iter().next() {
+            self.request(Action::OpenTarget(p));
+        }
+    }
+
+    fn toggle_edit(&mut self) {
+        if self.editing {
+            self.request(Action::ExitEdit);
+        } else {
+            self.start_edit();
+        }
+    }
+
+    /// 마크다운 링크 클릭은 egui가 '주소 열기' 명령으로 내보낸다. 프로젝트 안 링크는 여기서 가로챈다.
+    fn intercept_links(&mut self, ctx: &egui::Context) {
+        let Some(cur) = self.current.clone() else { return };
+        let mut target = None;
+        ctx.output_mut(|o| {
+            o.commands.retain(|c| match c {
+                egui::OutputCommand::OpenUrl(u) => match doc::resolve_link(&cur, &u.url) {
+                    Link::External => true,
+                    Link::Doc(p) => {
+                        target = Some(p);
+                        false
+                    }
+                    Link::Anchor(_) | Link::Other(_) => false,
+                },
+                _ => true,
+            })
+        });
+        if let Some(p) = target {
+            if self.files.contains(&p) {
+                self.request(Action::Navigate(p));
+            } else {
+                let name = p.rsplit('/').next().unwrap_or(&p).to_string();
+                self.open_new_doc(doc::dir_of(&p), &name, Some(trf!("{}: {p}\n새로 만들까요?", "{}: {p}\nCreate it?", missing_label())));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 화면
+
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("side").resizable(true).default_size(270.0).show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(tr("파일 이름 찾기", "Find by file name")).desired_width(f32::INFINITY));
+            ui.separator();
+            let current = self.current.clone().unwrap_or_default();
+            if let Some(p) = self.expand.take() {
+                self.open_ancestors(&p);
+            }
+            if self.reveal_current {
+                self.open_ancestors(&current);
+            }
+            // 이름을 고치던 항목이나 선택한 항목이 밖에서 사라졌으면 그만둔다
+            if self.name_form.as_ref().is_some_and(|f| !self.root.join(&f.target).exists()) {
+                self.name_form = None;
+            }
+            if self.selected.as_ref().is_some_and(|(p, _)| !self.root.join(p).exists()) {
+                self.selected = None;
+            }
+            let rows = self.rows();
+            let selected = self.selected.clone();
+            let rename = self.name_form.take();
+            let mut view = TreeView {
+                current: &current,
+                selected: selected.as_ref().map(|(p, d)| (p.as_str(), *d)),
+                focus: self.tree_focus,
+                open: &self.open_dirs,
+                all_open: !self.filter.trim().is_empty(),
+                reveal: self.reveal_current,
+                scroll_to_selected: self.scroll_to_selected,
+                cmd: None,
+                select: None,
+                toggle: None,
+                clicked: false,
+                menu_open: false,
+                rename,
+                rename_done: None,
+            };
+            let area = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                show_rows(ui, &rows, &mut view);
+                // 목록 아래 빈 곳을 우클릭하면 최상위 폴더에 대한 메뉴
+                let rest = ui.allocate_response(egui::vec2(ui.available_width(), ui.available_height().max(40.0)), egui::Sense::click());
+                view.clicked |= rest.clicked() || rest.secondary_clicked();
+                let menu = rest.context_menu(|ui| {
+                    if ui.button(tr("새 문서", "New document")).clicked() {
+                        view.cmd = Some(TreeCmd::NewDoc(String::new()));
+                        ui.close();
+                    }
+                    if ui.button(tr("새 폴더", "New folder")).clicked() {
+                        view.cmd = Some(TreeCmd::NewFolder(String::new()));
+                        ui.close();
+                    }
+                    if ui.button(tr("탐색기에서 열기", "Open in Explorer")).clicked() {
+                        view.cmd = Some(TreeCmd::Reveal(String::new()));
+                        ui.close();
+                    }
+                });
+                view.menu_open |= menu.is_some();
+            });
+            let TreeView { cmd, select, toggle, clicked, menu_open, rename, rename_done, .. } = view;
+            self.name_form = rename;
+            self.reveal_current = false;
+            self.scroll_to_selected = false;
+            // 목록 안을 누르면 방향키가 목록으로 가고, 다른 곳을 누르면 목록을 떠난다
+            let pressed_outside = ui.ctx().input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.inner_rect.contains(p)));
+            if clicked {
+                self.tree_focus = true;
+            } else if pressed_outside && !menu_open && !self.modal_open() {
+                self.tree_focus = false;
+            }
+            if let Some(d) = toggle {
+                self.toggle_dir(&d);
+            }
+            if let Some(s) = select {
+                self.selected = Some(s);
+            }
+            match rename_done {
+                Some(true) => self.apply_name_form(),
+                Some(false) => self.cancel_name_form(),
+                None => {}
+            }
+            if let Some(c) = cmd {
+                self.tree_command(c);
+            }
+        });
+    }
+
+    /// 확인 창처럼 다른 조작을 막는 창이 떠 있는지
+    fn modal_open(&self) -> bool {
+        self.confirm.is_some()
+            || self.picker.is_some()
+            || self.new_doc.is_some()
+            || self.import.is_some()
+            || self.image_form.is_some()
+            || self.delete_form.is_some()
+            || self.settings_open
+    }
+
+    // ------------------------------------------------------------------
+    // 목록의 선택과 방향키
+
+    /// 지금 목록에 보이는 줄
+    fn rows(&self) -> Vec<doc::Row> {
+        doc::visible_rows(&self.tree, &self.open_dirs, &self.filter.trim().to_lowercase())
+    }
+
+    /// 그 경로가 보이도록 상위 폴더를 모두 펼친다.
+    fn open_ancestors(&mut self, path: &str) {
+        let mut p = doc::dir_of(path);
+        while !p.is_empty() {
+            self.open_dirs.insert(p.to_string());
+            p = doc::dir_of(p);
+        }
+    }
+
+    /// 폴더를 접거나 펼친다. 접는 폴더 안에 선택이 있었으면 탐색기처럼 그 폴더로 선택을 옮긴다.
+    fn toggle_dir(&mut self, path: &str) {
+        if !self.open_dirs.remove(path) {
+            self.open_dirs.insert(path.to_string());
+        } else if self.selected.as_ref().is_some_and(|(s, _)| s != path && doc::moved_path(s, path, "").is_some()) {
+            self.selected = Some((path.to_string(), true));
+        }
+    }
+
+    fn tree_key(&mut self, key: doc::TreeKey) {
+        let rows = self.rows();
+        let sel = self.selected.as_ref().and_then(|(p, d)| rows.iter().position(|r| r.path == *p && r.is_dir == *d));
+        match doc::tree_move(&rows, sel, &self.open_dirs, !self.filter.trim().is_empty(), key) {
+            doc::TreeMove::Select(i) => {
+                self.selected = Some((rows[i].path.clone(), rows[i].is_dir));
+                self.scroll_to_selected = true;
+            }
+            doc::TreeMove::Open(p) => {
+                self.open_dirs.insert(p);
+            }
+            doc::TreeMove::Close(p) => {
+                self.open_dirs.remove(&p);
+            }
+            doc::TreeMove::Stay => {}
+        }
+    }
+
+    /// Enter: 문서는 열고, 폴더는 접거나 펼친다.
+    fn tree_enter(&mut self) {
+        match self.selected.clone() {
+            Some((p, true)) => self.toggle_dir(&p),
+            Some((p, false)) if self.current.as_deref() != Some(p.as_str()) => self.request(Action::Navigate(p)),
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 목록의 우클릭 동작
+
+    fn tree_command(&mut self, cmd: TreeCmd) {
+        match cmd {
+            TreeCmd::Open(p) => self.request(Action::Navigate(p)),
+            TreeCmd::NewDoc(folder) => self.open_new_doc(&folder, "", None),
+            TreeCmd::NewFolder(parent) => self.create_folder(&parent),
+            TreeCmd::Rename(path, is_dir) => self.start_rename(path, is_dir, false),
+            TreeCmd::Delete(path, is_dir) => self.open_delete(path, is_dir),
+            TreeCmd::Reveal(path) => self.reveal_in_explorer(&path),
+        }
+    }
+
+    /// 지금 열린 문서가 `path`이거나 그 폴더 안에 있는지
+    fn touches_current(&self, path: &str) -> bool {
+        self.current.as_deref().is_some_and(|c| doc::moved_path(c, path, "").is_some())
+    }
+
+    fn open_delete(&mut self, path: String, is_dir: bool) {
+        let full = self.root.join(&path);
+        self.delete_form = Some(DeleteForm {
+            file_count: if is_dir { doc::count_files(&full) } else { 1 },
+            linked: doc::linked_from(&self.root, &self.files, &path),
+            unsaved: self.is_dirty() && self.touches_current(&path),
+            path,
+            is_dir,
+            error: None,
+        });
+    }
+
+    /// 확인 창에서 고른 대로 휴지통으로 보낸다. 열려 있던 문서가 사라지면 다른 문서로 넘어간다.
+    fn confirm_delete(&mut self) {
+        // 지운 자리의 이웃으로 선택을 옮기려고 지우기 전 위치를 적어 둔다
+        let row_idx = self.delete_form.as_ref().and_then(|f| self.rows().iter().position(|r| r.path == f.path));
+        let Some(form) = self.delete_form.as_mut() else { return };
+        let path = form.path.clone();
+        let full = self.root.join(&path);
+        // 프로젝트 폴더 자체나 그 밖의 것은 지우지 않는다
+        let inside = doc::path_in_root(&self.root, &full).is_some_and(|rel| !rel.is_empty());
+        let result = if inside { doc::trash(&full) } else { Err(tr("프로젝트 폴더 안의 파일만 지울 수 있습니다.", "Only files inside the project folder can be deleted.").to_string()) };
+        if let Err(e) = result {
+            form.error = Some(e);
+            return;
+        }
+        self.delete_form = None;
+        let was_current = self.touches_current(&path);
+        let sel_gone = self.selected.as_ref().is_some_and(|(s, _)| doc::moved_path(s, &path, "").is_some());
+        self.history.retain(|h| doc::moved_path(h, &path, "").is_none());
+        self.rescan();
+        self.rendered_hash = 0;
+        if was_current {
+            self.editing = false;
+            self.conflict = false;
+            self.buffer.clear();
+            self.current = None;
+            self.hist_idx = self.history.len().saturating_sub(1);
+            let next = self.files.iter().find(|f| *f == "wiki/index.md").or_else(|| self.files.first()).cloned();
+            match next {
+                Some(f) => self.navigate(f),
+                None => {
+                    self.segments.clear();
+                    self.frontmatter.clear();
+                    self.source.clear();
+                    self.error = Some(tr("md 파일이 없습니다.", "No md files here.").into());
+                }
+            }
+        } else {
+            self.hist_idx = self.history.iter().rposition(|h| Some(h) == self.current.as_ref()).unwrap_or(self.history.len().saturating_sub(1));
+            if !self.editing {
+                self.render_source();
+            }
+        }
+        if sel_gone {
+            let rows = self.rows();
+            self.selected = row_idx.and_then(|i| rows.get(i.min(rows.len().saturating_sub(1)))).map(|r| (r.path.clone(), r.is_dir));
+            self.scroll_to_selected = true;
+        }
+        self.notice = Some((trf!("휴지통으로 보냈습니다: {path}", "Moved to Recycle Bin: {path}"), false));
+    }
+
+    /// 목록의 그 항목을 제자리 입력 칸으로 바꾼다.
+    fn start_rename(&mut self, path: String, is_dir: bool, created: bool) {
+        // 찾기에 걸러져 안 보이는 항목은 고칠 수 없으므로 찾기를 푼다
+        self.filter.clear();
+        self.expand = Some(path.clone());
+        self.selected = Some((path.clone(), is_dir));
+        self.tree_focus = true;
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        self.name_form = Some(NameForm { target: path, is_dir, name, error: None, focus: true, created });
+    }
+
+    /// 탐색기처럼 '새 폴더'를 바로 만들고 이름을 고치게 한다.
+    fn create_folder(&mut self, parent: &str) {
+        let dir = if parent.is_empty() { self.root.clone() } else { self.root.join(parent) };
+        let path = doc::unique_path(&dir, tr("새 폴더", "New folder"));
+        if let Err(e) = std::fs::create_dir(&path) {
+            self.notice = Some((trf!("폴더를 만들 수 없습니다: {e}", "Cannot create folder: {e}"), true));
+            return;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.rescan();
+        self.start_rename(if parent.is_empty() { name } else { format!("{parent}/{name}") }, true, true);
+    }
+
+    /// 이름 입력을 그만둔다. 방금 만든 폴더는 '새 폴더'라는 이름으로 남는다.
+    fn cancel_name_form(&mut self) {
+        if let Some(form) = self.name_form.take() {
+            if form.created {
+                self.notice = Some((trf!("폴더를 만들었습니다: {}/", "Created folder: {}/", form.target), false));
+            }
+        }
+    }
+
+    /// 입력한 이름으로 바꾼다. 쓸 수 없는 이름이면 입력 칸을 닫지 않고 이유를 보여 준다.
+    fn apply_name_form(&mut self) {
+        let Some(form) = self.name_form.as_mut() else { return };
+        let old = form.target.clone();
+        let (is_dir, created) = (form.is_dir, form.created);
+        let old_name = old.rsplit('/').next().unwrap_or(&old).to_string();
+        // 이름이 바뀌면 끊길 링크 수 (바꾸기 전에 세어 둔다)
+        let linked = if created { 0 } else { doc::linked_from(&self.root, &self.files, &old).len() };
+        let result = (|| -> Result<String, String> {
+            let name = if is_dir { doc::validate_folder_name(&form.name)? } else { doc::validate_name(&form.name)? };
+            let parent = doc::dir_of(&old);
+            let new = if parent.is_empty() { name.clone() } else { format!("{parent}/{name}") };
+            if name == old_name {
+                return Ok(new);
+            }
+            // 대소문자만 바꾸는 경우는 같은 파일이므로 허용한다
+            if self.root.join(&new).exists() && name.to_lowercase() != old_name.to_lowercase() {
+                return Err(tr("이미 있는 이름입니다.", "That name is already taken.").into());
+            }
+            std::fs::rename(self.root.join(&old), self.root.join(&new)).map_err(|e| trf!("이름을 바꿀 수 없습니다: {e}", "Cannot rename: {e}"))?;
+            Ok(new)
+        })();
+        let new = match result {
+            Ok(n) => n,
+            Err(e) => {
+                form.error = Some(e);
+                form.focus = true;
+                return;
+            }
+        };
+        self.name_form = None;
+        if created {
+            self.notice = Some((trf!("폴더를 만들었습니다: {new}/", "Created folder: {new}/"), false));
+        }
+        if new != old {
+            // 열려 있는 문서와 방문 기록이 옛 경로를 가리키면 새 경로로 옮긴다
+            let moved = |p: &mut String| {
+                if let Some(n) = doc::moved_path(p, &old, &new) {
+                    *p = n;
+                }
+            };
+            self.history.iter_mut().for_each(moved);
+            if let Some(c) = self.current.as_mut() {
+                moved(c);
+            }
+            if let Some(c) = self.edit_after_nav.as_mut() {
+                moved(c);
+            }
+            self.open_dirs = self.open_dirs.drain().map(|p| doc::moved_path(&p, &old, &new).unwrap_or(p)).collect();
+            self.reveal_current = true;
+            if !created {
+                let mut msg = trf!("이름을 바꿨습니다: {old} → {new}", "Renamed: {old} → {new}");
+                if linked > 0 {
+                    msg += &trf!(" · 이것을 링크한 문서 {linked}개의 링크가 끊겼습니다", " · links from {linked} document(s) are now broken");
+                }
+                self.notice = Some((msg, false));
+            }
+        }
+        self.rescan();
+        self.rendered_hash = 0;
+        if !self.editing {
+            self.render_source();
+        }
+        self.selected = Some((new.clone(), is_dir));
+        self.scroll_to_selected = true;
+        self.expand = Some(new);
+    }
+
+    /// Windows 탐색기에서 그 파일(폴더)을 선택한 상태로 보여 준다. 최상위면 프로젝트 폴더를 연다.
+    fn reveal_in_explorer(&mut self, path: &str) {
+        let full = if path.is_empty() { self.root.clone() } else { self.root.join(path) };
+        let win = doc::plain_path(&full).trim_end_matches('/').replace('/', "\\");
+        let mut cmd = std::process::Command::new("explorer.exe");
+        #[cfg(windows)]
+        {
+            // 탐색기는 `/select,"경로"` 꼴만 알아듣는다. 표준 인자 따옴표 처리로는 이 꼴이 나오지 않는다.
+            use std::os::windows::process::CommandExt;
+            cmd.raw_arg(if path.is_empty() { format!("\"{win}\"") } else { format!("/select,\"{win}\"") });
+        }
+        if let Err(e) = cmd.spawn() {
+            self.notice = Some((trf!("탐색기를 열 수 없습니다: {e}", "Cannot open Explorer: {e}"), true));
+        }
+    }
+
+    /// 타이틀바 바로 아래의 메뉴 줄
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("menu").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button(tr("파일", "File"), |ui| {
+                    if ui.button(tr("새 문서 (Ctrl+N)", "New document (Ctrl+N)")).clicked() {
+                        let folder = doc::dir_of(self.current.as_deref().unwrap_or("")).to_string();
+                        self.open_new_doc(&folder, "", None);
+                        ui.close();
+                    }
+                    if ui.button(tr("파일 열기 (Ctrl+O)", "Open file (Ctrl+O)")).clicked() {
+                        ui.close();
+                        self.pick_open_file();
+                    }
+                    if ui.button(tr("폴더 열기", "Open folder")).clicked() {
+                        ui.close();
+                        self.pick_open_folder();
+                    }
+                    ui.separator();
+                    if ui.button(tr("가져오기 (프로젝트로 복사)", "Import (copy into project)")).clicked() {
+                        ui.close();
+                        self.pick_import();
+                    }
+                    if ui.add_enabled(self.editing, egui::Button::new(tr("이미지 넣기", "Insert image"))).on_disabled_hover_text(tr("편집 모드에서 쓸 수 있습니다", "Available in edit mode")).clicked() {
+                        ui.close();
+                        self.pick_images();
+                    }
+                    ui.separator();
+                    if ui.button(tr("종료 (Alt+F4)", "Exit (Alt+F4)")).clicked() {
+                        ui.close();
+                        self.request_exit(ui.ctx());
+                    }
+                });
+                // 설정은 메뉴 안에 숨기지 않고 바로 보이게 둔다. 누르면 설정 창이 뜬다.
+                if ui.button(tr("설정", "Settings")).clicked() {
+                    self.image_folder_draft = self.image_folder.clone();
+                    self.settings_open = true;
+                }
+            });
+        });
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let can_back = self.hist_idx > 0;
+                let can_fwd = self.hist_idx + 1 < self.history.len();
+                if ui.add_enabled(can_back, egui::Button::new("←")).on_hover_text(tr("뒤로 (Alt+←)", "Back (Alt+←)")).clicked() {
+                    self.request(Action::History(-1));
+                }
+                if ui.add_enabled(can_fwd, egui::Button::new("→")).on_hover_text(tr("앞으로 (Alt+→)", "Forward (Alt+→)")).clicked() {
+                    self.request(Action::History(1));
+                }
+                if self.is_dirty() {
+                    ui.label(egui::RichText::new("●").weak()).on_hover_text(tr("저장하지 않은 변경이 있습니다", "Unsaved changes"));
+                }
+                // 상대 경로와 전체 경로를 함께 보여 준다. 클릭하면 그 경로를 복사한다.
+                if let Some(cur) = self.current.clone() {
+                    let full = doc::plain_path(&self.root.join(&cur)).replace('/', "\\");
+                    // 오른쪽 버튼에 가려지지 않게, 자리가 모자라면 앞쪽을 줄인다
+                    let pad = 2.0 * ui.spacing().item_spacing.x;
+                    let room = ui.available_width() - self.top_right_w - pad;
+                    let shown = elide_front(ui, &cur, room).unwrap_or_else(|| format!("…/{}", doc::file_stem(&cur)));
+                    let rel = ui
+                        .add(egui::Label::new(shown).selectable(false).sense(egui::Sense::click()))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(trf!("{cur}\n{full}\n(클릭하면 상대 경로 복사)", "{cur}\n{full}\n(click to copy the relative path)"));
+                    if rel.clicked() {
+                        ui.ctx().copy_text(cur.clone());
+                        self.notice = Some((tr("상대 경로를 복사했습니다", "Copied the relative path").into(), false));
+                    }
+                    let room = ui.available_width() - self.top_right_w - pad;
+                    if let Some(shown) = elide_front(ui, &full, room) {
+                        let abs = ui
+                            .add(egui::Label::new(egui::RichText::new(shown).weak()).selectable(false).sense(egui::Sense::click()))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(trf!("{full}\n(클릭하면 복사)", "{full}\n(click to copy)"));
+                        if abs.clicked() {
+                            ui.ctx().copy_text(full);
+                            self.notice = Some((tr("전체 경로를 복사했습니다", "Copied the full path").into(), false));
+                        }
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(if self.dark { tr("밝게", "Light") } else { tr("어둡게", "Dark") }).on_hover_text(tr("밝게/어둡게 바꾸기", "Switch between light and dark")).clicked() {
+                        self.dark = !self.dark;
+                        ui.ctx().set_theme(if self.dark { egui::Theme::Dark } else { egui::Theme::Light });
+                    }
+                    let can_edit = self.current.is_some() && self.error.is_none();
+                    let label = if self.editing { tr("보기로 (Ctrl+E)", "View (Ctrl+E)") } else { tr("편집 (Ctrl+E)", "Edit (Ctrl+E)") };
+                    if ui.add_enabled(can_edit, egui::Button::new(label)).clicked() {
+                        self.toggle_edit();
+                    }
+                    if self.editing && ui.add_enabled(self.is_dirty(), egui::Button::new(tr("저장 (Ctrl+S)", "Save (Ctrl+S)"))).clicked() {
+                        self.save(false);
+                    }
+                    if let Some((n, is_error)) = &self.notice {
+                        if *is_error {
+                            ui.colored_label(egui::Color32::from_rgb(0xd0, 0x5a, 0x40), n);
+                        } else {
+                            ui.label(egui::RichText::new(n).weak());
+                        }
+                    }
+                    self.top_right_w = ui.min_rect().width();
+                });
+            });
+        });
+    }
+
+    fn content(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            if self.editing {
+                self.edit_view(ui);
+                return;
+            }
+            let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+            if self.scroll_to_top {
+                scroll = scroll.vertical_scroll_offset(0.0);
+                self.scroll_to_top = false;
+            }
+            scroll.show(ui, |ui| {
+                let margin = ((ui.available_width() - MAX_DOC_WIDTH) / 2.0).max(12.0);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(margin);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(MAX_DOC_WIDTH.min(ui.available_width() - 12.0));
+                        ui.add_space(12.0);
+                        self.doc_body(ui);
+                        ui.add_space(60.0);
+                    });
+                });
+            });
+        });
+    }
+
+    /// 편집 화면: 왼쪽 원문, 오른쪽 미리보기
+    fn edit_view(&mut self, ui: &mut egui::Ui) {
+        if self.conflict {
+            ui.horizontal(|ui| {
+                ui.colored_label(egui::Color32::from_rgb(0xd0, 0x5a, 0x40), tr("이 문서가 밖에서 바뀌었습니다.", "This document was changed outside the viewer."));
+                if ui.button(tr("다시 불러오기 (내 변경 버림)", "Reload (discard my changes)")).clicked() {
+                    self.conflict = false;
+                    self.load_current();
+                }
+                if ui.button(tr("내 것으로 덮어쓰기", "Overwrite with mine")).clicked() {
+                    self.save(true);
+                }
+            });
+            ui.separator();
+        }
+        let buffer = std::mem::take(&mut self.buffer);
+        self.render_text(&buffer);
+        self.buffer = buffer;
+
+        // 왼쪽 편집 | 경계선 | 오른쪽 미리보기. 경계선을 끌어 비율을 바꾼다.
+        let area = ui.available_rect_before_wrap();
+        let total = (area.width() - SPLIT_HANDLE).max(1.0);
+        self.split = doc::clamp_split(self.split, total, MIN_PANE);
+        let left_w = (total * self.split).round();
+        let handle = egui::Rect::from_min_size(egui::pos2(area.min.x + left_w, area.min.y), egui::vec2(SPLIT_HANDLE, area.height()));
+        let left = egui::Rect::from_min_max(area.min, egui::pos2(handle.min.x, area.max.y));
+        let right = egui::Rect::from_min_max(egui::pos2(handle.max.x, area.min.y), area.max);
+
+        let resp = ui
+            .interact(handle, ui.scope_id().with("split-handle"), egui::Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        if resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            if let Some(p) = resp.interact_pointer_pos() {
+                self.split = doc::clamp_split((p.x - area.min.x - SPLIT_HANDLE / 2.0) / total, total, MIN_PANE);
+            }
+        }
+        if resp.double_clicked() {
+            self.split = 0.5;
+        }
+        let stroke = if resp.dragged() || resp.hovered() {
+            egui::Stroke::new(2.0, ui.visuals().selection.bg_fill)
+        } else {
+            ui.visuals().widgets.noninteractive.bg_stroke
+        };
+        ui.painter().vline(handle.center().x, handle.y_range(), stroke);
+
+        let layout = egui::Layout::top_down(egui::Align::LEFT);
+        let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(layout));
+        left_ui.set_clip_rect(left);
+        self.editor(&mut left_ui);
+
+        let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(layout));
+        right_ui.set_clip_rect(right);
+        egui::ScrollArea::vertical().id_salt("preview").auto_shrink([false, false]).show(&mut right_ui, |ui| {
+            ui.add_space(4.0);
+            self.doc_body(ui);
+            ui.add_space(60.0);
+        });
+        ui.allocate_rect(area, egui::Sense::hover());
+    }
+
+    fn editor(&mut self, ui: &mut egui::Ui) {
+        let id = egui::Id::unique(EDITOR_ID);
+        let ctx = ui.ctx().clone();
+        if let Some(c) = self.set_cursor.take() {
+            if let Some(mut st) = egui::text_edit::TextEditState::load(&ctx, id) {
+                let cc = egui::text::CCursor::new(c);
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(cc)));
+                st.store(&ctx, id);
+            }
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        if self.focus_editor {
+            self.focus_editor = false;
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        egui::ScrollArea::vertical().id_salt("editor").auto_shrink([false, false]).show(ui, |ui| {
+            let out = egui::TextEdit::multiline(&mut self.buffer)
+                .id(id)
+                .desired_width(f32::INFINITY)
+                .min_size(egui::vec2(0.0, ui.available_height()))
+                .lock_focus(true)
+                .show(ui);
+            if let Some(r) = out.cursor_range {
+                self.cursor = Some((r.primary.index.into(), r.secondary.index.into()));
+            }
+            if out.response.response.changed() {
+                if let Some((p, s)) = self.cursor {
+                    if p == s {
+                        if let Some(start) = doc::wiki_trigger(&self.buffer, p) {
+                            self.open_picker((start, p), false);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn doc_body(&mut self, ui: &mut egui::Ui) {
+        if let Some(e) = &self.error {
+            ui.label(egui::RichText::new(e).weak());
+            return;
+        }
+        let dark = ui.visuals().dark_mode;
+        if !self.frontmatter.is_empty() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::Grid::new("frontmatter").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+                    for (k, vs) in &self.frontmatter {
+                        ui.label(egui::RichText::new(k).weak());
+                        ui.label(vs.join("\n"));
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.add_space(8.0);
+        }
+        if !self.broken.is_empty() {
+            ui.label(
+                egui::RichText::new(trf!(
+                    "아직 없는 문서 {}개 (삭제됐거나 아직 작성되지 않음): {}", "{} link(s) to documents not created yet (deleted or not written): {}",
+                    self.broken.len(),
+                    self.broken.join(", ")
+                ))
+                .weak(),
+            );
+            ui.add_space(6.0);
+        }
+        let base = self.root.join(doc::dir_of(self.current.as_deref().unwrap_or("")));
+        let scheme = format!("{}/", doc::file_uri(&base));
+        let (pending_bg, pending_line) = if dark {
+            (egui::Color32::from_rgb(0x3a, 0x31, 0x20), egui::Color32::from_rgb(0xc4, 0x8a, 0x1c))
+        } else {
+            (egui::Color32::from_rgb(0xff, 0xf6, 0xe0), egui::Color32::from_rgb(0xe0, 0xa5, 0x26))
+        };
+        let segments = std::mem::take(&mut self.segments);
+        for (i, seg) in segments.iter().enumerate() {
+            match seg {
+                Segment::Image(img) => {
+                    ui.push_id(i, |ui| self.image_block(ui, img));
+                }
+                Segment::Normal(md) => {
+                    ui.push_id(i, |ui| {
+                        CommonMarkViewer::new().default_implicit_uri_scheme(scheme.clone()).show(ui, &mut self.cache, md);
+                    });
+                }
+                Segment::Pending(md) => {
+                    ui.add_space(4.0);
+                    ui.push_id(i, |ui| {
+                        egui::Frame::new()
+                            .fill(pending_bg)
+                            .stroke(egui::Stroke::new(1.0, pending_line))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                CommonMarkViewer::new().default_implicit_uri_scheme(scheme.clone()).show(ui, &mut self.cache, md);
+                            });
+                    });
+                    ui.add_space(4.0);
+                }
+            }
+        }
+        self.segments = segments;
+        if let Some((line, width)) = self.resized.take() {
+            self.apply_resize(line, width);
+        }
+    }
+
+    /// 본문 `line`번째 줄의 이미지 크기를 원문에 적는다 (`None`이면 크기 표시를 지운다).
+    fn apply_resize(&mut self, line: usize, size: doc::ImageSize) {
+        if self.editing {
+            doc::rewrite_line(&mut self.buffer, self.body_line0 + line, |l| doc::set_image_size(l, size));
+        }
+    }
+
+    /// 한 줄에 혼자 있는 이미지. 편집 중이면 오른쪽 아래 손잡이를 끌어 크기를 바꾼다.
+    fn image_block(&mut self, ui: &mut egui::Ui, img: &doc::ImageRef) {
+        let note = |ui: &mut egui::Ui, msg: String| {
+            ui.label(egui::RichText::new(msg).weak());
+        };
+        let cur = self.current.clone().unwrap_or_default();
+        let uri = match doc::resolve_image(&self.root, &cur, &img.url) {
+            doc::ImageSrc::Web(u) | doc::ImageSrc::Other(u) => u,
+            doc::ImageSrc::File(p) => {
+                if !p.is_file() {
+                    note(ui, trf!("이미지를 찾을 수 없음: {}", "Image not found: {}", img.url));
+                    return;
+                }
+                doc::file_uri(&p)
+            }
+        };
+        let texture = match ui.ctx().try_load_texture(&uri, egui::TextureOptions::default(), egui::load::SizeHint::default()) {
+            Ok(egui::load::TexturePoll::Ready { texture }) => texture,
+            Ok(egui::load::TexturePoll::Pending { .. }) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    note(ui, trf!("이미지를 불러오는 중: {}", "Loading image: {}", img.url));
+                });
+                return;
+            }
+            Err(e) => {
+                note(ui, trf!("이미지를 불러오지 못함: {} ({e})", "Could not load image: {} ({e})", img.url));
+                return;
+            }
+        };
+        let orig = texture.size;
+        if orig.x < 1.0 || orig.y < 1.0 {
+            return;
+        }
+        let avail = ui.available_width().max(MIN_IMAGE);
+        let ratio = orig.y / orig.x;
+        // 원문에 적힌 크기. 미리보기 폭보다 넓으면 비율을 지키며 줄여서 보여 준다.
+        let base = match img.size {
+            Some((w, h)) => {
+                let w = (w as f32).max(MIN_IMAGE);
+                let h = h.map(|h| (h as f32).max(MIN_IMAGE)).unwrap_or(w * ratio);
+                egui::vec2(w, h) * (avail / w).min(1.0)
+            }
+            None => egui::vec2(1.0, ratio) * orig.x.min(avail),
+        };
+        let dragging = self.resizing.filter(|(line, _)| *line == img.line).map(|(_, s)| s);
+        let size = dragging.unwrap_or(base);
+        let resp = ui.add(egui::Image::from_texture(texture).maintain_aspect_ratio(false).fit_to_exact_size(size));
+        let rect = resp.rect;
+        if !img.alt.is_empty() {
+            resp.on_hover_text(&img.alt);
+        }
+        if !self.editing {
+            return;
+        }
+
+        let accent = ui.visuals().selection.bg_fill;
+        if dragging.is_some() || ui.rect_contains_pointer(rect) {
+            ui.painter().rect_stroke(rect, 0, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+        }
+        let c = rect.center();
+        let len = |extent: f32| (extent * 0.3).clamp(8.0, 28.0);
+        let grips = [
+            (
+                Grip::Corner,
+                egui::Rect::from_min_max(rect.max - egui::vec2(IMAGE_HANDLE, IMAGE_HANDLE), rect.max),
+                egui::CursorIcon::ResizeNwSe,
+                tr("끌어서 크기 조절 (비율 유지) · 더블클릭하면 원본 크기", "Drag to resize (keep ratio) · double-click for original size"),
+            ),
+            (
+                Grip::Right,
+                egui::Rect::from_center_size(egui::pos2(rect.right() - 4.0, c.y), egui::vec2(8.0, len(rect.height()))),
+                egui::CursorIcon::ResizeHorizontal,
+                tr("끌어서 가로만 조절 · 더블클릭하면 원본 크기", "Drag to change width only · double-click for original size"),
+            ),
+            (
+                Grip::Bottom,
+                egui::Rect::from_center_size(egui::pos2(c.x, rect.bottom() - 4.0), egui::vec2(len(rect.width()), 8.0)),
+                egui::CursorIcon::ResizeVertical,
+                tr("끌어서 세로만 조절 · 더블클릭하면 원본 크기", "Drag to change height only · double-click for original size"),
+            ),
+        ];
+        for (k, (grip, area, cursor, tip)) in grips.into_iter().enumerate() {
+            let h = ui.interact(area, egui::Id::unique(("image-resize", img.line, k)), egui::Sense::click_and_drag()).on_hover_cursor(cursor);
+            let active = h.dragged() || h.hovered();
+            ui.painter().rect_filled(area, 2, if active { accent } else { accent.gamma_multiply(0.7) });
+            ui.painter().rect_stroke(area, 2, egui::Stroke::new(1.0, egui::Color32::WHITE), egui::StrokeKind::Inside);
+            if h.dragged() {
+                ui.ctx().set_cursor_icon(cursor);
+                if let Some(p) = h.interact_pointer_pos() {
+                    let w = (p.x - rect.left()).clamp(MIN_IMAGE, avail).round();
+                    let tall = (p.y - rect.top()).clamp(MIN_IMAGE, MAX_IMAGE_HEIGHT).round();
+                    let new = match grip {
+                        Grip::Corner => egui::vec2(w, (w * base.y / base.x).round().max(1.0)),
+                        Grip::Right => egui::vec2(w, base.y.round()),
+                        Grip::Bottom => egui::vec2(base.x.round(), tall),
+                    };
+                    self.resizing = Some((img.line, new));
+                }
+            } else {
+                h.clone().on_hover_text(tip);
+            }
+            if h.drag_stopped() {
+                if let Some((line, s)) = self.resizing.take() {
+                    // 원본 비율 그대로면 가로만 적는다
+                    let proportional = (s.y - s.x * ratio).abs() <= 1.0;
+                    self.resized = Some((line, Some((s.x as u32, (!proportional).then_some(s.y as u32)))));
+                }
+            }
+            if h.double_clicked() {
+                self.resizing = None;
+                self.resized = Some((img.line, None));
+            }
+        }
+        if dragging.is_some() {
+            // 끄는 동안 크기를 보여 준다
+            let text = format!("{:.0} x {:.0} px", size.x, size.y);
+            let galley = ui.painter().layout_no_wrap(text, egui::FontId::proportional(13.0), egui::Color32::WHITE);
+            let tag = egui::Rect::from_min_size(rect.left_top() + egui::vec2(6.0, 6.0), galley.size() + egui::vec2(8.0, 4.0));
+            ui.painter().rect_filled(tag, 3, egui::Color32::from_black_alpha(180));
+            ui.painter().galley(tag.min + egui::vec2(4.0, 2.0), galley, egui::Color32::WHITE);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 대화 창
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        self.confirm_dialog(ctx);
+        self.picker_dialog(ctx);
+        self.new_doc_dialog(ctx);
+        self.import_dialog(ctx);
+        self.image_dialog(ctx);
+        self.settings_dialog(ctx);
+        self.delete_dialog(ctx);
+    }
+
+    /// 지우기 전에 무엇이 사라지는지 보여 주고 묻는다.
+    fn delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some(form) = self.delete_form.as_ref() else { return };
+        let (mut go, mut cancel) = (false, false);
+        let resp = egui::Modal::new(egui::Id::unique("delete-form")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.heading(tr("삭제", "Delete"));
+            if form.is_dir {
+                ui.label(trf!("{}/ 폴더와 그 안의 파일 {}개를 휴지통으로 보냅니다.", "The folder {}/ and the {} file(s) in it will be moved to the Recycle Bin.", form.path, form.file_count));
+            } else {
+                ui.label(trf!("{} 문서를 휴지통으로 보냅니다.", "{} will be moved to the Recycle Bin.", form.path));
+            }
+            ui.label(egui::RichText::new(tr("휴지통에서 되살릴 수 있습니다.", "You can restore it from the Recycle Bin.")).weak().small());
+            if form.unsaved {
+                ui.colored_label(egui::Color32::from_rgb(0xd0, 0x5a, 0x40), tr("저장하지 않은 변경이 있습니다. 삭제하면 사라집니다.", "There are unsaved changes. They will be lost if you delete this."));
+            }
+            if !form.linked.is_empty() {
+                ui.add_space(6.0);
+                ui.label(trf!("이것을 링크한 문서 {}개 (삭제하면 그 링크는 '아직 없는 문서'로 표시됩니다)", "{} document(s) link to this (after deleting, those links show as 'not created yet')", form.linked.len()));
+                egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                    for l in &form.linked {
+                        ui.label(egui::RichText::new(l).weak());
+                    }
+                });
+            }
+            if let Some(e) = &form.error {
+                ui.colored_label(egui::Color32::from_rgb(0xd0, 0x5a, 0x40), e);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(tr("휴지통으로 보내기", "Move to Recycle Bin")).clicked() {
+                    go = true;
+                }
+                if ui.button(tr("취소", "Cancel")).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if go {
+            self.confirm_delete();
+        } else if cancel || resp.should_close() {
+            self.delete_form = None;
+        }
+    }
+
+    /// 프로젝트 밖의 이미지를 복사해서 넣을지, 원래 경로 그대로 넣을지 묻는다.
+    fn image_dialog(&mut self, ctx: &egui::Context) {
+        let Some(form) = self.image_form.as_mut() else { return };
+        let mut choice = None;
+        let mut cancel = false;
+        let resp = egui::Modal::new(egui::Id::unique("image-insert")).show(ctx, |ui| {
+            ui.set_width(500.0);
+            ui.heading(tr("프로젝트 밖의 이미지", "Images outside the project"));
+            ui.label(tr("아래 이미지는 프로젝트 폴더 밖에 있습니다. 어떻게 넣을까요?", "These images are outside the project folder. How should they be inserted?"));
+            egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                for s in &form.outside {
+                    ui.label(egui::RichText::new(s).weak());
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(tr("복사할 폴더", "Copy to folder"));
+                ui.add(egui::TextEdit::singleline(&mut form.folder).hint_text(tr("(최상위)", "(top level)")).desired_width(320.0));
+            });
+            ui.label(egui::RichText::new(tr("복사: 위 폴더로 복사하고 상대 경로로 링크합니다. 원본은 그대로 둡니다.", "Copy: copies into the folder above and links by relative path. The original is left untouched.")).weak().small());
+            ui.label(
+                egui::RichText::new(tr("그대로: 복사하지 않고 원래 경로로 링크합니다. 원본을 옮기거나 지우면 보이지 않고, 다른 PC에서도 보이지 않습니다.", "Keep path: links to the original location without copying. The image disappears if the original is moved or deleted, and it will not show on another PC."))
+                    .weak()
+                    .small(),
+            );
+            if let Some(e) = &form.error {
+                ui.colored_label(egui::Color32::from_rgb(0xd0, 0x5a, 0x40), e);
+            }
+            ui.add_space(6.0);
+            ui.checkbox(&mut form.remember, tr("다음부터 묻지 않고 이 선택 사용 (위쪽 메뉴의 설정에서 바꿀 수 있음)", "Don't ask again, use this choice (change it in Settings on the menu bar)"));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button(tr("복사해서 넣기", "Copy and insert")).clicked() {
+                    choice = Some(true);
+                }
+                if ui.button(tr("원래 경로 그대로 넣기", "Insert with original path")).clicked() {
+                    choice = Some(false);
+                }
+                if ui.button(tr("취소", "Cancel")).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if let Some(copy) = choice {
+            self.answer_image_form(copy);
+        } else if cancel || resp.should_close() {
+            self.image_form = None;
+        }
+    }
+
+    /// 확인 창의 선택대로 이미지를 넣는다. '다음부터 묻지 않기'를 골랐으면 설정에 남긴다.
+    fn answer_image_form(&mut self, copy: bool) {
+        let Some(mut form) = self.image_form.take() else { return };
+        match self.place_images(&form.paths, copy, &form.folder) {
+            Ok(()) => {
+                if form.remember {
+                    self.outside_image = if copy { OutsideImage::Copy } else { OutsideImage::Keep };
+                }
+            }
+            Err(e) => {
+                form.error = Some(e);
+                self.image_form = Some(form);
+            }
+        }
+    }
+
+    fn settings_dialog(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut close = false;
+        let resp = egui::Modal::new(egui::Id::unique("settings")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.heading(tr("설정", "Settings"));
+            ui.add_space(6.0);
+            ui.label(tr("언어", "Language"));
+            ui.horizontal(|ui| {
+                let choices = [
+                    (lang::Choice::System, tr("시스템 기본", "System default")),
+                    (lang::Choice::Ko, "한국어"),
+                    (lang::Choice::En, "English"),
+                ];
+                for (choice, label) in choices {
+                    if ui.radio_value(&mut self.lang_choice, choice, label).changed() {
+                        lang::set(self.lang_choice.resolve());
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            ui.label(tr("프로젝트 폴더 밖의 이미지를 넣을 때", "When inserting an image from outside the project folder"));
+            ui.radio_value(&mut self.outside_image, OutsideImage::Ask, tr("매번 묻기", "Ask every time"));
+            ui.radio_value(&mut self.outside_image, OutsideImage::Copy, tr("묻지 않고 프로젝트로 복사", "Copy into the project without asking"));
+            ui.radio_value(&mut self.outside_image, OutsideImage::Keep, tr("묻지 않고 원래 경로 그대로 링크", "Link to the original path without asking"));
+            ui.add_space(10.0);
+            ui.label(tr("이미지를 복사할 폴더 (문서가 있는 폴더 아래)", "Folder to copy images into (under the document's folder)"));
+            ui.add(egui::TextEdit::singleline(&mut self.image_folder_draft).hint_text(tr("(문서와 같은 폴더)", "(same folder as the document)")).desired_width(240.0));
+            match doc::validate_folder(&self.image_folder_draft) {
+                Ok(f) => {
+                    self.image_folder = f;
+                    if self.current.is_some() {
+                        ui.label(egui::RichText::new(trf!("지금 문서라면: {}/", "For the current document: {}/", self.default_image_folder())).weak().small());
+                    }
+                }
+                Err(e) => {
+                    ui.colored_label(egui::Color32::from_rgb(0xd0, 0x5a, 0x40), e);
+                }
+            }
+            ui.add_space(10.0);
+            if ui.button(tr("닫기", "Close")).clicked() {
+                close = true;
+            }
+        });
+        if close || resp.should_close() {
+            self.settings_open = false;
+            self.image_folder_draft = self.image_folder.clone();
+        }
+    }
+
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.confirm.clone() else { return };
+        let mut choice = None;
+        let resp = egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading(tr("저장하지 않은 변경이 있습니다", "Unsaved changes"));
+            ui.label(self.current.as_deref().unwrap_or(""));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(tr("저장", "Save")).clicked() {
+                    choice = Some(0);
+                }
+                if ui.button(tr("저장 안 함", "Don't save")).clicked() {
+                    choice = Some(1);
+                }
+                if ui.button(tr("취소", "Cancel")).clicked() {
+                    choice = Some(2);
+                }
+            });
+        });
+        if resp.should_close() && choice.is_none() {
+            choice = Some(2);
+        }
+        match choice {
+            Some(0) => {
+                self.confirm = None;
+                if self.save(false) {
+                    self.finish_confirmed(ctx, action);
+                }
+            }
+            Some(1) => {
+                self.confirm = None;
+                self.buffer = self.source.clone();
+                self.finish_confirmed(ctx, action);
+            }
+            Some(_) => self.confirm = None,
+            None => {}
+        }
+    }
+
+    /// 창의 X 버튼과 같다: 저장하지 않은 변경이 있으면 `logic`이 닫기를 멈추고 저장 확인 창을 띄운다.
+    fn request_exit(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn finish_confirmed(&mut self, ctx: &egui::Context, action: Action) {
+        let closing = matches!(action, Action::Close);
+        self.perform(action);
+        if closing {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn picker_dialog(&mut self, ctx: &egui::Context) {
+        let Some(picker) = self.picker.as_mut() else { return };
+        let q = picker.query.trim().to_lowercase();
+        let matches: Vec<String> = self
+            .files
+            .iter()
+            .filter(|f| Some(f.as_str()) != self.current.as_deref())
+            .filter(|f| {
+                q.is_empty()
+                    || f.to_lowercase().contains(&q)
+                    || self.titles.get(*f).is_some_and(|t| t.to_lowercase().contains(&q))
+            })
+            .cloned()
+            .collect();
+        let mut chosen = None;
+        let resp = egui::Modal::new(egui::Id::unique("picker")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.heading(tr("링크할 문서", "Link to document"));
+            let (down, up, enter) = ui.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                )
+            });
+            let edit = ui.add(egui::TextEdit::singleline(&mut picker.query).hint_text(tr("이름이나 제목으로 찾기", "Find by name or title")).desired_width(f32::INFINITY));
+            if picker.focus {
+                picker.focus = false;
+                edit.request_focus();
+            }
+            if edit.changed() {
+                picker.sel = 0;
+            }
+            if !matches.is_empty() {
+                if down {
+                    picker.sel = (picker.sel + 1).min(matches.len() - 1);
+                }
+                if up {
+                    picker.sel = picker.sel.saturating_sub(1);
+                }
+                picker.sel = picker.sel.min(matches.len() - 1);
+                if enter {
+                    chosen = Some(matches[picker.sel].clone());
+                }
+            }
+            if !picker.label.is_empty() {
+                ui.label(egui::RichText::new(trf!("링크 이름: {}", "Link text: {}", picker.label)).weak());
+            }
+            ui.separator();
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                if matches.is_empty() {
+                    ui.label(egui::RichText::new(tr("찾는 문서가 없습니다.", "No matching documents.")).weak());
+                }
+                for (i, f) in matches.iter().enumerate() {
+                    let title = self.titles.get(f).map(String::as_str).unwrap_or_else(|| doc::file_stem(f));
+                    let r = ui.selectable_label(i == picker.sel, format!("{title}    {f}"));
+                    if i == picker.sel && (up || down) {
+                        r.scroll_to_me(None);
+                    }
+                    if r.clicked() {
+                        chosen = Some(f.clone());
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(tr("↑↓ 고르기 · Enter 넣기 · Esc 닫기", "↑↓ choose · Enter insert · Esc close")).weak().small());
+        });
+        if let Some(f) = chosen {
+            self.insert_link(&f);
+        } else if resp.should_close() {
+            self.picker = None;
+            self.focus_editor = true;
+        }
+    }
+
+    fn folder_choices(&self) -> Vec<String> {
+        fn walk(d: &doc::Dir, out: &mut Vec<String>) {
+            for c in &d.dirs {
+                out.push(c.path.clone());
+                walk(c, out);
+            }
+        }
+        let mut out = vec![String::new()];
+        walk(&self.tree, &mut out);
+        out
+    }
+
+    fn new_doc_dialog(&mut self, ctx: &egui::Context) {
+        if self.new_doc.is_none() {
+            return;
+        }
+        let folders = self.folder_choices();
+        let root = self.root.clone();
+        let Some(form) = self.new_doc.as_mut() else { return };
+        let mut create = false;
+        let mut cancel = false;
+        let resp = egui::Modal::new(egui::Id::unique("new_doc")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.heading(tr("새 문서", "New document"));
+            if let Some(intro) = &form.intro {
+                ui.label(intro);
+                ui.add_space(4.0);
+            }
+            egui::Grid::new("new_doc_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label(tr("폴더", "Folder"));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut form.folder).hint_text(tr("(최상위)", "(top level)")).desired_width(250.0));
+                    egui::ComboBox::from_id_salt("folder_pick").selected_text(tr("고르기", "Choose")).show_ui(ui, |ui| {
+                        for f in &folders {
+                            let label = if f.is_empty() { tr("(최상위)", "(top level)") } else { f };
+                            if ui.selectable_label(*f == form.folder, label).clicked() {
+                                form.folder = f.clone();
+                            }
+                        }
+                    });
+                });
+                ui.end_row();
+                ui.label(tr("이름", "Name"));
+                let name = ui.add(egui::TextEdit::singleline(&mut form.name).hint_text(tr("예: my-note (.md는 자동)", "e.g. my-note (.md is added)")).desired_width(250.0));
+                if form.focus {
+                    form.focus = false;
+                    name.request_focus();
+                }
+                if name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    create = true;
+                }
+                ui.end_row();
+            });
+            let template = doc::validate_folder(&form.folder).ok().map(|f| root.join(f).join("_template.md"));
+            if template.is_some_and(|t| t.is_file()) {
+                ui.checkbox(&mut form.use_template, tr("이 폴더의 _template.md로 시작", "Start from this folder's _template.md"));
+            }
+            if let Some(e) = &form.error {
+                ui.colored_label(egui::Color32::from_rgb(0xd0, 0x5a, 0x40), e);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button(tr("만들기", "Create")).clicked() {
+                    create = true;
+                }
+                if ui.button(tr("취소", "Cancel")).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if create {
+            self.create_doc();
+        } else if cancel || resp.should_close() {
+            self.new_doc = None;
+        }
+    }
+
+    fn import_dialog(&mut self, ctx: &egui::Context) {
+        if self.import.is_none() {
+            return;
+        }
+        let folders = self.folder_choices();
+        let Some(form) = self.import.as_mut() else { return };
+        let mut go = false;
+        let mut cancel = false;
+        let resp = egui::Modal::new(egui::Id::unique("import")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading(tr("프로젝트로 가져오기", "Import into project"));
+            ui.label(tr("아래 파일을 프로젝트 폴더로 복사합니다. 원본은 그대로 둡니다.", "These files will be copied into the project folder. The originals are left untouched."));
+            egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                for s in &form.sources {
+                    ui.label(egui::RichText::new(s.display().to_string()).weak());
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(tr("넣을 폴더", "Destination folder"));
+                ui.add(egui::TextEdit::singleline(&mut form.folder).hint_text(tr("(최상위)", "(top level)")).desired_width(220.0));
+                egui::ComboBox::from_id_salt("import_folder").selected_text(tr("고르기", "Choose")).show_ui(ui, |ui| {
+                    for f in &folders {
+                        let label = if f.is_empty() { tr("(최상위)", "(top level)") } else { f };
+                        if ui.selectable_label(*f == form.folder, label).clicked() {
+                            form.folder = f.clone();
+                        }
+                    }
+                });
+            });
+            ui.label(egui::RichText::new(tr("같은 이름이 있으면 '이름 (2).md'처럼 번호를 붙입니다. 문서 안의 그림 파일은 복사하지 않습니다.", "If the name is taken, a number is added, like 'name (2).md'. Images used in the documents are not copied.")).weak().small());
+            if let Some(e) = &form.error {
+                ui.colored_label(egui::Color32::from_rgb(0xd0, 0x5a, 0x40), e);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button(tr("가져오기", "Import")).clicked() {
+                    go = true;
+                }
+                if ui.button(tr("취소", "Cancel")).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if go {
+            self.do_import();
+        } else if cancel || resp.should_close() {
+            self.import = None;
+        }
+    }
+
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let name = self.current.as_deref().and_then(|c| c.rsplit('/').next()).unwrap_or("");
+        let dirty = if self.is_dirty() { "● " } else { "" };
+        let title = if name.is_empty() { app_title().to_string() } else { format!("{dirty}{name} — {}", app_title()) };
+        if title != self.last_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
+    }
+}
+
+impl eframe::App for Viewer {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.is_dirty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm = Some(Action::Close);
+        }
+        self.poll();
+        self.handle_input(ctx);
+        #[cfg(debug_assertions)]
+        self.selftest(ctx);
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.menu_bar(ui);
+        self.side_panel(ui);
+        self.top_bar(ui);
+        self.content(ui);
+        self.dialogs(&ctx);
+        self.intercept_links(&ctx);
+        self.update_title(&ctx);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string("theme", if self.dark { "dark".into() } else { "light".into() });
+        storage.set_string("split", self.split.to_string());
+        storage.set_string("outside_image", self.outside_image.key().into());
+        storage.set_string("image_folder", self.image_folder.clone());
+        storage.set_string("lang", self.lang_choice.key().into());
+        storage.set_string("tree_root", self.root.to_string_lossy().into_owned());
+        let mut open: Vec<&str> = self.open_dirs.iter().map(String::as_str).collect();
+        open.sort_unstable();
+        storage.set_string("tree_open", open.join("\n"));
+    }
+}
+
+/// 파일 목록·수정 시각·빈 폴더로 만든 지문. 바뀌면 목록을 다시 만든다.
+fn tree_signature(root: &Path, files: &[String], empty_dirs: &[String]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    doc::signature(root, files).hash(&mut h);
+    empty_dirs.hash(&mut h);
+    h.finish()
+}
+
+/// 목록 안의 제자리 이름 입력 칸. Enter나 다른 곳 클릭은 확정, Esc는 취소.
+fn rename_box(ui: &mut egui::Ui, form: &mut NameForm, done: &mut Option<bool>) {
+    let id = egui::Id::unique("tree-rename");
+    let mut out = egui::TextEdit::singleline(&mut form.name).id(id).desired_width(f32::INFINITY).show(ui);
+    let resp = out.response.response.clone();
+    if resp.changed() {
+        form.error = None;
+    }
+    if form.focus {
+        form.focus = false;
+        resp.request_focus();
+        resp.scroll_to_me(Some(egui::Align::Center));
+        // 탐색기처럼 확장자를 뺀 이름 부분만 선택해 둔다
+        let all = form.name.chars().count();
+        let stem = if form.is_dir { all } else { form.name.rfind('.').filter(|i| *i > 0).map_or(all, |i| form.name[..i].chars().count()) };
+        out.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(stem))));
+        out.state.store(ui.ctx(), id);
+    } else if resp.lost_focus() {
+        let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        // 이름이 잘못됐다고 알린 뒤 고치지 않고 다른 곳을 누르면 그만둔다
+        *done = Some(!esc && (enter || form.error.is_none()));
+    }
+}
+
+/// 자리가 모자라면 앞쪽을 `…`로 줄인다. 뒤쪽 몇 글자도 못 보여 줄 만큼 좁으면 `None`.
+fn elide_front(ui: &egui::Ui, text: &str, room: f32) -> Option<String> {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let width = |s: String| ui.painter().layout_no_wrap(s, font.clone(), egui::Color32::WHITE).size().x;
+    if width(text.to_string()) <= room {
+        return Some(text.to_string());
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let tail = |cut: usize| format!("…{}", chars[cut..].iter().collect::<String>());
+    let (mut lo, mut hi) = (1, chars.len());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if width(tail(mid)) <= room {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    (chars.len() - lo >= 12).then(|| tail(lo))
+}
+
+/// 목록을 한 줄씩 그린다. 폴더는 화살표를 눌러야 접히고, 이름을 누르면 선택만 된다.
+fn show_rows(ui: &mut egui::Ui, rows: &[doc::Row], t: &mut TreeView) {
+    let row_h = ui.spacing().interact_size.y;
+    let gap = ui.spacing().item_spacing.y;
+    let left = ui.cursor().left();
+    let guide = ui.visuals().widgets.noninteractive.bg_stroke;
+    let warn = egui::Color32::from_rgb(0xd0, 0x5a, 0x40);
+    for row in rows {
+        let renaming = t.rename.as_ref().is_some_and(|r| r.is_dir == row.is_dir && r.target == row.path);
+        let selected = t.selected.is_some_and(|(p, d)| p == row.path && d == row.is_dir);
+        let name = row.path.rsplit('/').next().unwrap_or(&row.path);
+        let line = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(row.depth as f32 * TREE_INDENT);
+            if row.is_dir {
+                let (rect, arrow) = ui.allocate_exact_size(egui::vec2(TREE_INDENT, row_h), egui::Sense::click());
+                let open = t.all_open || t.open.contains(&row.path);
+                let icon = arrow.clone().with_new_rect(egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(ui.spacing().icon_width * 0.7)));
+                egui::collapsing_header::paint_default_icon(ui, if open { 1.0 } else { 0.0 }, &icon);
+                if arrow.clicked() {
+                    t.toggle = Some(row.path.clone());
+                    t.clicked = true;
+                }
+            }
+            if renaming {
+                let TreeView { rename, rename_done, .. } = &mut *t;
+                if let Some(form) = rename.as_mut() {
+                    rename_box(ui, form, rename_done);
+                }
+                return None;
+            }
+            let mut text = egui::RichText::new(if row.is_dir { format!("{name}/") } else { name.to_string() });
+            if !selected && !row.is_dir && row.path == t.current {
+                // 열려 있는 문서는 선택돼 있지 않아도 알아볼 수 있게 한다
+                text = text.strong();
+            }
+            if selected && !t.focus {
+                let dim = ui.visuals().selection.bg_fill.gamma_multiply(0.45);
+                ui.visuals_mut().selection.bg_fill = dim;
+            }
+            Some(ui.selectable_label(selected, text).on_hover_text(&row.path))
+        });
+        if let Some(resp) = line.inner {
+            if resp.clicked() || resp.secondary_clicked() {
+                t.select = Some((row.path.clone(), row.is_dir));
+                t.clicked = true;
+            }
+            if row.is_dir {
+                if resp.double_clicked() {
+                    t.toggle = Some(row.path.clone());
+                }
+            } else if resp.clicked() {
+                t.cmd = Some(TreeCmd::Open(row.path.clone()));
+            }
+            let menu = resp.context_menu(|ui| {
+                let folder = if row.is_dir { row.path.clone() } else { doc::dir_of(&row.path).to_string() };
+                if ui.button(if row.is_dir { tr("새 문서", "New document") } else { tr("같은 폴더에 새 문서", "New document in this folder") }).clicked() {
+                    t.cmd = Some(TreeCmd::NewDoc(folder.clone()));
+                    ui.close();
+                }
+                if row.is_dir && ui.button(tr("새 폴더", "New folder")).clicked() {
+                    t.cmd = Some(TreeCmd::NewFolder(folder));
+                    ui.close();
+                }
+                if ui.button(tr("이름 바꾸기 (F2)", "Rename (F2)")).clicked() {
+                    t.cmd = Some(TreeCmd::Rename(row.path.clone(), row.is_dir));
+                    ui.close();
+                }
+                if ui.button(tr("탐색기에서 보기", "Show in Explorer")).clicked() {
+                    t.cmd = Some(TreeCmd::Reveal(row.path.clone()));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(tr("삭제 (Delete)", "Delete (Del)")).clicked() {
+                    t.cmd = Some(TreeCmd::Delete(row.path.clone(), row.is_dir));
+                    ui.close();
+                }
+            });
+            t.menu_open |= menu.is_some();
+            if t.scroll_to_selected && selected {
+                resp.scroll_to_me(None);
+            } else if t.reveal && !t.scroll_to_selected && !row.is_dir && row.path == t.current {
+                resp.scroll_to_me(Some(egui::Align::Center));
+            }
+        }
+        // 들여쓴 깊이만큼 세로 안내선
+        let rect = line.response.rect;
+        for level in 0..row.depth {
+            let x = left + (level as f32 + 0.5) * TREE_INDENT;
+            ui.painter().vline(x, (rect.top() - gap / 2.0)..=(rect.bottom() + gap / 2.0), guide);
+        }
+        if renaming {
+            if let Some(e) = t.rename.as_ref().and_then(|r| r.error.as_ref()) {
+                ui.horizontal(|ui| {
+                    ui.add_space((row.depth + usize::from(row.is_dir)) as f32 * TREE_INDENT);
+                    ui.label(egui::RichText::new(e).color(warn).small());
+                });
+            }
+        }
+    }
+}
+
+/// 한글을 그리려고 시스템 글꼴(맑은 고딕 등)을 불러온다.
+fn setup_fonts(ctx: &egui::Context) {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let candidates = ["malgun.ttf", "NanumGothic.ttf", "gulim.ttc"];
+    let Some(bytes) = candidates.iter().find_map(|n| std::fs::read(Path::new(&windir).join("Fonts").join(n)).ok()) else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("korean".into(), Arc::new(egui::FontData::from_owned(bytes)));
+    if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        f.insert(0, "korean".into());
+    }
+    if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+        f.push("korean".into());
+    }
+    ctx.set_fonts(fonts);
+}

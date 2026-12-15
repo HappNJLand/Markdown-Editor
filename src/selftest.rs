@@ -1,0 +1,628 @@
+//! 디버그 빌드 전용 화면 점검. 릴리스 exe에는 들어가지 않는다.
+//!
+//! 환경 변수로 화면 상태를 만들고 PNG로 찍은 뒤 끝낸다.
+//!   MDEDIT_SHOT=<png 경로>
+//!   MDEDIT_STATE=view|edit|type|picker|newdoc|missing|import|confirm|conflict|imgdialog|settings|...
+//!   MDEDIT_WAIT_MS=<찍기 전에 기다릴 시간> (웹 이미지처럼 늦게 뜨는 것용)
+//! 동작 점검(flows, imgflows)은 MDEDIT_REPORT=<결과 파일>에 적는다. 예시 프로젝트(examples/ko)의 복사본에서만 돌릴 것.
+use crate::{Action, DeleteForm, ImageForm, ImportForm, OutsideImage, TreeCmd, Viewer};
+use eframe::egui;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static FRAME: AtomicU32 = AtomicU32::new(0);
+static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static SHOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl Viewer {
+    /// 목록의 선택과 방향키 동작을 돌려 본다. 시험 파일 하나가 실제 휴지통으로 간다.
+    fn run_key_flows(&mut self) {
+        use crate::doc::TreeKey::{Down, End, Home, Left, Right, Up};
+        let mut out = Vec::new();
+        let mut check = |name: &str, ok: bool, detail: String| out.push(format!("{} {name}: {detail}", if ok { "OK  " } else { "FAIL" }));
+        let sel = |v: &Viewer| v.selected.as_ref().map(|(p, d)| format!("{p}{}", if *d { "/" } else { "" })).unwrap_or_default();
+        let root = self.root.clone();
+        let jeju = "wiki/places/jeju";
+        let hallasan = format!("{jeju}/hallasan.md");
+
+        // 문서를 열면 그 문서가 선택되고 상위 폴더가 펼쳐져 있다
+        check("start", sel(self) == hallasan && self.open_dirs.contains(jeju), sel(self));
+        self.tree_key(Up);
+        let first = sel(self);
+        self.tree_key(Up);
+        check("up", first == format!("{jeju}/aewol.md") && sel(self) == format!("{jeju}/"), format!("{first} -> {}", sel(self)));
+        // 왼쪽: 펼쳐진 폴더를 접는다. 아래로 가면 접힌 폴더 안은 건너뛴다
+        self.tree_key(Left);
+        check("left-closes", !self.open_dirs.contains(jeju) && sel(self) == format!("{jeju}/"), sel(self));
+        self.tree_key(Down);
+        check("down-skips-closed", sel(self) == "wiki/plans/", sel(self));
+        // 오른쪽: 접힌 폴더를 펼치고, 한 번 더 누르면 첫 항목으로
+        self.tree_key(Up);
+        self.tree_key(Right);
+        check("right-opens", self.open_dirs.contains(jeju) && sel(self) == format!("{jeju}/"), sel(self));
+        self.tree_key(Right);
+        check("right-first-child", sel(self) == format!("{jeju}/aewol.md"), sel(self));
+        self.tree_key(Right);
+        check("right-on-file-stays", sel(self) == format!("{jeju}/aewol.md"), sel(self));
+        // 왼쪽: 문서에서는 상위 폴더로, 접힌 폴더에서도 상위 폴더로
+        self.tree_key(Left);
+        check("left-parent", sel(self) == format!("{jeju}/"), sel(self));
+        self.tree_key(Left);
+        self.tree_key(Left);
+        check("left-closed-parent", sel(self) == "wiki/places/" && !self.open_dirs.contains(jeju), sel(self));
+        self.tree_key(Home);
+        let home = sel(self);
+        self.tree_key(Up);
+        check("home", home == "README.md" && sel(self) == home, home.clone());
+        self.tree_key(End);
+        let end = sel(self);
+        self.tree_key(Down);
+        check("end", end == "raw/" && sel(self) == end, end.clone());
+        // Enter: 폴더는 접거나 펼치고, 문서는 연다. 방향키만으로는 열리지 않는다
+        self.tree_enter();
+        let opened = self.open_dirs.contains("raw");
+        self.tree_enter();
+        check("enter-folder", opened && !self.open_dirs.contains("raw"), String::new());
+        self.selected = Some(("wiki/index.md".into(), false));
+        self.tree_enter();
+        check("enter-opens", self.current.as_deref() == Some("wiki/index.md"), format!("{:?}", self.current));
+        self.tree_key(Down);
+        check("arrow-does-not-open", sel(self) == "wiki/log.md" && self.current.as_deref() == Some("wiki/index.md"), sel(self));
+        // 다른 문서를 열면 선택이 따라가고, 선택이 든 폴더를 접으면 그 폴더로 옮겨 간다
+        self.navigate(hallasan.clone());
+        self.open_ancestors(&hallasan);
+        check("open-selects", sel(self) == hallasan, sel(self));
+        self.toggle_dir("wiki/places");
+        check("collapse-moves-selection", sel(self) == "wiki/places/", sel(self));
+        self.toggle_dir("wiki/places");
+        // 찾는 중: 맞는 것만 보이고, 폴더는 접히지 않는다
+        self.filter = "HALLASAN".into();
+        let rows = self.rows();
+        let only = rows.iter().filter(|r| !r.is_dir).all(|r| r.path.to_lowercase().contains("hallasan")) && rows.iter().any(|r| r.path == hallasan);
+        self.tree_key(Home);
+        let top = sel(self);
+        let before = self.open_dirs.clone();
+        self.tree_key(Left);
+        let stayed = sel(self) == top && self.open_dirs == before;
+        self.tree_key(Right);
+        check("filter", only && stayed && sel(self) != top, format!("{} rows, {top} -> {}", rows.len(), sel(self)));
+        self.filter.clear();
+        // Delete: 확인 창을 띄우고, 지운 뒤에는 그 자리의 이웃이 선택된다
+        self.selected = Some(("wiki/log.md".into(), false));
+        self.open_delete("wiki/log.md".into(), false);
+        let asked = self.delete_form.is_some() && root.join("wiki/log.md").exists();
+        self.confirm_delete();
+        check("delete-selects-neighbor", asked && !root.join("wiki/log.md").exists() && sel(self) == "wiki/timeline.md", sel(self));
+        // 이름을 바꾼 폴더는 펼친 상태와 선택이 따라온다
+        self.open_ancestors(&hallasan);
+        self.start_rename(jeju.into(), true, false);
+        if let Some(f) = self.name_form.as_mut() {
+            f.name = "제주도".into();
+        }
+        self.apply_name_form();
+        let new = "wiki/places/제주도";
+        check("rename-keeps-open-and-selection", sel(self) == format!("{new}/") && self.open_dirs.contains(new) && !self.open_dirs.contains(jeju), sel(self));
+
+        if let Ok(p) = std::env::var("MDEDIT_REPORT") {
+            let _ = std::fs::write(p, out.join("\n") + "\n");
+        }
+    }
+
+    /// 목록 우클릭 동작(새 폴더, 폴더 지정 새 문서, 이름 바꾸기, 휴지통 삭제)을 실제로 돌려 본다.
+    /// 지운 시험 파일은 실제 휴지통으로 간다.
+    fn run_tree_flows(&mut self) {
+        let mut out = Vec::new();
+        let mut check = |name: &str, ok: bool, detail: String| out.push(format!("{} {name}: {detail}", if ok { "OK  " } else { "FAIL" }));
+        let root = self.root.clone();
+        let has_dir = |v: &Viewer, p: &str| v.folder_choices().iter().any(|f| f == p);
+        let name_it = |v: &mut Viewer, name: &str| {
+            if let Some(f) = v.name_form.as_mut() {
+                f.name = name.into();
+            }
+            v.apply_name_form();
+        };
+
+        // 1) 새 폴더: 탐색기처럼 '새 폴더'를 바로 만들고 제자리에서 이름을 고친다. 비어 있어도 목록에 보인다
+        self.tree_command(TreeCmd::NewFolder("wiki/places".into()));
+        check(
+            "new-folder-created",
+            root.join("wiki/places/새 폴더").is_dir()
+                && has_dir(self, "wiki/places/새 폴더")
+                && self.name_form.as_ref().is_some_and(|f| f.target == "wiki/places/새 폴더" && f.name == "새 폴더" && f.is_dir && f.created),
+            String::new(),
+        );
+        name_it(self, "새 장소");
+        check(
+            "new-folder",
+            root.join("wiki/places/새 장소").is_dir() && !root.join("wiki/places/새 폴더").exists() && self.name_form.is_none() && has_dir(self, "wiki/places/새 장소"),
+            format!("{:?}", self.notice),
+        );
+        // 같은 이름으로는 바꾸지 못하고 입력 칸이 남는다
+        self.tree_command(TreeCmd::NewFolder("wiki/places".into()));
+        name_it(self, "새 장소");
+        check("new-folder-dup", self.name_form.as_ref().is_some_and(|f| f.error.is_some() && f.focus), String::new());
+        let mut bad_ok = true;
+        for bad in ["", "a/b", "..", ".x"] {
+            name_it(self, bad);
+            bad_ok &= self.name_form.as_ref().is_some_and(|f| f.error.is_some());
+        }
+        check("new-folder-bad-names", bad_ok && !root.join("wiki/places/a").exists(), String::new());
+        // 그만두면(Esc) 탐색기처럼 '새 폴더'라는 이름으로 남는다
+        self.cancel_name_form();
+        check("new-folder-cancel", self.name_form.is_none() && root.join("wiki/places/새 폴더").is_dir(), format!("{:?}", self.notice));
+        // 이름을 그대로 두고 확정해도 된다. 또 만들면 번호가 붙는다
+        self.tree_command(TreeCmd::NewFolder("wiki/places".into()));
+        let second = self.name_form.as_ref().map(|f| f.target.clone()).unwrap_or_default();
+        self.apply_name_form();
+        check("new-folder-numbered", second == "wiki/places/새 폴더 (2)" && root.join(&second).is_dir() && self.name_form.is_none(), second.clone());
+        self.tree_command(TreeCmd::NewFolder(String::new()));
+        name_it(self, "자료");
+        check("new-folder-root", root.join("자료").is_dir() && has_dir(self, "자료"), String::new());
+
+        // 2) 폴더를 지정한 새 문서
+        self.tree_command(TreeCmd::NewDoc("wiki/places/새 장소".into()));
+        check("new-doc-folder", self.new_doc.as_ref().is_some_and(|f| f.folder == "wiki/places/새 장소"), String::new());
+        if let Some(f) = self.new_doc.as_mut() {
+            f.name = "seogwipo".into();
+        }
+        self.create_doc();
+        check("new-doc", root.join("wiki/places/새 장소/seogwipo.md").is_file() && self.current.as_deref() == Some("wiki/places/새 장소/seogwipo.md"), format!("{:?}", self.current));
+        self.perform(Action::ExitEdit);
+        self.navigate("wiki/places/jeju/hallasan.md".into());
+
+        // 3) 삭제 확인 창: 이 문서를 링크한 문서를 보여 준다. 취소하면 아무 일도 없다
+        self.tree_command(TreeCmd::Delete("wiki/places/jeju/aewol.md".into(), false));
+        let linked = self.delete_form.as_ref().map(|f| f.linked.clone()).unwrap_or_default();
+        check("delete-linked", linked.iter().any(|l| l == "wiki/places/jeju/hallasan.md") && self.delete_form.as_ref().is_some_and(|f| !f.unsaved && f.file_count == 1), format!("{linked:?}"));
+        self.delete_form = None;
+        check("delete-cancel", root.join("wiki/places/jeju/aewol.md").is_file(), String::new());
+
+        // 4) 이름 바꾸기 (열려 있지 않은 문서). `.md`는 알아서 붙인다
+        self.tree_command(TreeCmd::Rename("wiki/places/jeju/aewol.md".into(), false));
+        check("rename-prefill", self.name_form.as_ref().is_some_and(|f| f.name == "aewol.md"), String::new());
+        name_it(self, "애월");
+        check(
+            "rename-file",
+            root.join("wiki/places/jeju/애월.md").is_file()
+                && !root.join("wiki/places/jeju/aewol.md").exists()
+                && self.files.iter().any(|f| f == "wiki/places/jeju/애월.md")
+                && self.current.as_deref() == Some("wiki/places/jeju/hallasan.md"),
+            format!("{:?}", self.notice),
+        );
+        check("rename-notice-links", self.notice.as_ref().is_some_and(|(m, _)| m.contains("링크한 문서 5개")), format!("{:?}", self.notice));
+        self.tree_command(TreeCmd::Rename("wiki/places/jeju/애월.md".into(), false));
+        name_it(self, "udo.md");
+        check("rename-exists", self.name_form.as_ref().is_some_and(|f| f.error.is_some()) && root.join("wiki/places/jeju/애월.md").is_file(), String::new());
+        self.name_form = None;
+        check("rename-breaks-link", self.broken.iter().any(|b| b == "wiki/places/jeju/aewol.md"), format!("{:?}", self.broken));
+
+        // 5) 편집 중인 문서의 이름을 바꿔도 쓰던 내용이 남고, 새 이름으로 저장된다
+        self.start_edit();
+        self.buffer.push_str("\n쓰던 내용");
+        self.tree_command(TreeCmd::Rename("wiki/places/jeju/hallasan.md".into(), false));
+        name_it(self, "한라산.md");
+        check("rename-current", self.current.as_deref() == Some("wiki/places/jeju/한라산.md") && self.is_dirty() && self.buffer.ends_with("쓰던 내용"), format!("{:?}", self.current));
+        self.last_poll = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        self.poll();
+        let saved = self.save(false);
+        let text = std::fs::read_to_string(root.join("wiki/places/jeju/한라산.md")).unwrap_or_default();
+        check("rename-current-save", saved && !self.conflict && text.contains("쓰던 내용") && !root.join("wiki/places/jeju/hallasan.md").exists(), format!("conflict={}", self.conflict));
+        self.perform(Action::ExitEdit);
+
+        // 6) 열린 문서가 든 폴더의 이름을 바꾸면 열린 문서 경로도 따라간다
+        self.tree_command(TreeCmd::Rename("wiki/places/jeju".into(), true));
+        name_it(self, "제주도");
+        let cur = self.current.clone().unwrap_or_default();
+        check(
+            "rename-folder",
+            cur == "wiki/places/제주도/한라산.md" && root.join(&cur).is_file() && !root.join("wiki/places/jeju").exists() && self.history.last() == Some(&cur),
+            cur.clone(),
+        );
+
+        // 7) 삭제: 열려 있지 않은 문서
+        self.tree_command(TreeCmd::Delete("wiki/places/제주도/애월.md".into(), false));
+        self.confirm_delete();
+        check(
+            "delete-file",
+            !root.join("wiki/places/제주도/애월.md").exists() && self.delete_form.is_none() && !self.files.iter().any(|f| f.ends_with("애월.md")) && self.current.as_deref() == Some(cur.as_str()),
+            format!("{:?}", self.notice),
+        );
+
+        // 8) 프로젝트 폴더 밖이나 프로젝트 폴더 자체는 지우지 않는다
+        let ext = root.parent().unwrap().join("ext");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("keep.txt"), "x").unwrap();
+        let mut guard_ok = true;
+        for bad in ["../ext/keep.txt", "../ext", "", "."] {
+            self.delete_form = Some(DeleteForm { path: bad.into(), is_dir: false, file_count: 1, linked: Vec::new(), unsaved: false, error: None });
+            self.confirm_delete();
+            guard_ok &= self.delete_form.as_ref().is_some_and(|f| f.error.is_some());
+        }
+        self.delete_form = None;
+        check("delete-guard", guard_ok && ext.join("keep.txt").is_file() && root.join("wiki").is_dir(), String::new());
+
+        // 9) 편집 중인 열린 문서를 지우면 경고하고, 지운 뒤 다른 문서로 넘어간다
+        self.start_edit();
+        self.buffer.push_str("\n안 저장");
+        self.tree_command(TreeCmd::Delete(cur.clone(), false));
+        check("delete-current-warns", self.delete_form.as_ref().is_some_and(|f| f.unsaved), String::new());
+        self.confirm_delete();
+        check("delete-current", !root.join(&cur).exists() && self.current.as_deref() == Some("wiki/index.md") && !self.editing && !self.history.contains(&cur), format!("{:?}", self.current));
+
+        // 10) 폴더 삭제: 안의 파일 수를 세어 보여 주고 통째로 보낸다
+        let n = crate::doc::count_files(&root.join("wiki/places/제주도"));
+        self.tree_command(TreeCmd::Delete("wiki/places/제주도".into(), true));
+        check("delete-folder-count", n >= 3 && self.delete_form.as_ref().is_some_and(|f| f.file_count == n && f.is_dir), format!("{n}"));
+        self.confirm_delete();
+        check("delete-folder", !root.join("wiki/places/제주도").exists() && !has_dir(self, "wiki/places/제주도") && self.current.as_deref() == Some("wiki/index.md"), String::new());
+        self.tree_command(TreeCmd::Delete("자료".into(), true));
+        self.confirm_delete();
+        check("delete-empty-folder", !root.join("자료").exists() && !has_dir(self, "자료"), String::new());
+
+        if let Ok(report) = std::env::var("MDEDIT_REPORT") {
+            let _ = std::fs::write(report, out.join("\n") + "\n");
+        }
+    }
+
+    /// 이미지 넣기(안·밖, 복사·그대로, 설정)와 크기 변경을 실제로 돌려 본다.
+    /// 프로젝트 복사본 옆에 ext/outside.png, ext2/outside.png(내용 다름)가 있어야 한다.
+    fn run_image_flows(&mut self) {
+        let mut out = Vec::new();
+        let mut check = |name: &str, ok: bool, detail: String| out.push(format!("{} {name}: {detail}", if ok { "OK  " } else { "FAIL" }));
+        let base = self.root.parent().unwrap().to_path_buf();
+        let (ext, ext2) = (base.join("ext/outside.png"), base.join("ext2/outside.png"));
+        let ext_plain = crate::doc::plain_path(&ext);
+        let dir = self.root.join("wiki/places/jeju");
+        let last = |v: &Viewer| v.buffer.trim_end().lines().last().unwrap_or("").to_string();
+
+        // 1) 보기 모드에서는 넣지 않는다
+        let before = self.source.clone();
+        self.insert_images(vec![ext.clone()]);
+        check("view-mode", !self.editing && self.image_form.is_none() && self.source == before, format!("{:?}", self.notice));
+
+        // 2) 프로젝트 안의 이미지는 묻지 않고 상대 경로로
+        self.start_edit();
+        self.cursor = None;
+        self.insert_images(vec![self.root.join("wiki/tips/지도 그림.png")]);
+        check("inside", self.image_form.is_none() && last(self) == "![지도 그림](<../../tips/지도 그림.png>)", last(self));
+
+        // 3) 밖의 이미지는 묻는다. 답하기 전에는 아무것도 하지 않는다
+        let before = self.buffer.clone();
+        self.insert_images(vec![ext.clone()]);
+        check("ask", self.image_form.is_some() && self.buffer == before && !dir.join("images").exists(), String::new());
+        check("ask-folder", self.image_form.as_ref().is_some_and(|f| f.folder == "wiki/places/jeju/images"), String::new());
+
+        // 4) 복사해서 넣기
+        self.answer_image_form(true);
+        check("copy", dir.join("images/outside.png").is_file() && last(self) == "![outside](images/outside.png)", last(self));
+        check("copy-keeps-source", ext.is_file() && self.outside_image == OutsideImage::Ask, String::new());
+
+        // 5) 같은 파일을 또 넣으면 다시 복사하지 않는다
+        self.insert_images(vec![ext.clone()]);
+        self.answer_image_form(true);
+        check("no-duplicate", !dir.join("images/outside (2).png").exists() && last(self) == "![outside](images/outside.png)", last(self));
+
+        // 6) 이름만 같고 내용이 다르면 번호를 붙인다 (덮어쓰지 않는다)
+        self.insert_images(vec![ext2.clone()]);
+        self.answer_image_form(true);
+        check(
+            "numbered",
+            dir.join("images/outside (2).png").is_file()
+                && last(self) == "![outside](<images/outside (2).png>)"
+                && std::fs::read(dir.join("images/outside.png")).ok() == std::fs::read(&ext).ok(),
+            last(self),
+        );
+
+        // 7) 원래 경로 그대로 넣기
+        let count = std::fs::read_dir(dir.join("images")).unwrap().count();
+        self.insert_images(vec![ext.clone()]);
+        self.answer_image_form(false);
+        check("keep", last(self) == format!("![outside]({ext_plain})") && std::fs::read_dir(dir.join("images")).unwrap().count() == count, last(self));
+
+        // 8) 복사할 폴더가 잘못되면 창을 닫지 않고 알려 준다
+        let before = self.buffer.clone();
+        self.insert_images(vec![ext.clone()]);
+        if let Some(f) = self.image_form.as_mut() {
+            f.folder = "../밖".into();
+        }
+        self.answer_image_form(true);
+        check("bad-folder", self.image_form.as_ref().is_some_and(|f| f.error.is_some()) && self.buffer == before && !base.join("밖").exists(), String::new());
+        self.image_form = None;
+
+        // 9) '다음부터 묻지 않기'를 고르면 설정에 남고, 다음부터 묻지 않는다
+        self.insert_images(vec![ext.clone()]);
+        if let Some(f) = self.image_form.as_mut() {
+            f.remember = true;
+        }
+        self.answer_image_form(false);
+        check("remember", self.outside_image == OutsideImage::Keep, format!("{:?}", self.outside_image));
+        self.buffer.push_str("\n끝");
+        self.insert_images(vec![ext.clone()]);
+        check("keep-no-ask", self.image_form.is_none() && last(self) == format!("![outside]({ext_plain})"), last(self));
+
+        // 10) 설정: 항상 복사 + 폴더 이름
+        self.outside_image = OutsideImage::Copy;
+        self.image_folder = "그림/사진".into();
+        self.insert_images(vec![ext.clone()]);
+        check(
+            "copy-no-ask",
+            self.image_form.is_none() && dir.join("그림/사진/outside.png").is_file() && last(self) == "![outside](그림/사진/outside.png)",
+            last(self),
+        );
+
+        // 11) 여러 장을 줄 중간에 넣으면 한 장씩 줄을 따로 잡는다
+        self.buffer = "앞뒤".into();
+        self.cursor = Some((1, 1));
+        self.insert_images(vec![ext.clone(), self.root.join("wiki/tips/지도 그림.png")]);
+        check(
+            "block",
+            self.buffer == "앞\n![outside](그림/사진/outside.png)\n\n![지도 그림](<../../tips/지도 그림.png>)\n뒤",
+            format!("{:?}", self.buffer),
+        );
+
+        // 12) 크기 바꾸기: 프론트매터가 있어도 맞는 줄을 고친다
+        self.buffer = "---\ntype: x\n---\n# 제목\n\n![사진](images/outside.png)\n\n끝\n".into();
+        let text = self.buffer.clone();
+        self.render_text(&text);
+        let line = self.segments.iter().find_map(|s| match s {
+            crate::doc::Segment::Image(i) => Some(i.line),
+            _ => None,
+        });
+        if let Some(line) = line {
+            self.apply_resize(line, Some((150, None)));
+        }
+        check("resize", self.buffer.contains("\n![사진|150](images/outside.png)\n") && self.buffer.starts_with("---\ntype: x\n---\n# 제목\n"), format!("{line:?}"));
+        if let Some(line) = line {
+            self.apply_resize(line, None);
+        }
+        check("resize-reset", self.buffer == text, String::new());
+        // 가로·세로를 따로 정하면 `가로x세로`로 적는다
+        if let Some(line) = line {
+            self.apply_resize(line, Some((300, Some(80))));
+        }
+        check("resize-free", self.buffer.contains("\n![사진|300x80](images/outside.png)\n"), String::new());
+        let text2 = self.buffer.clone();
+        self.render_text(&text2);
+        let size = self.segments.iter().find_map(|s| match s {
+            crate::doc::Segment::Image(i) => Some(i.size),
+            _ => None,
+        });
+        check("resize-free-read", size == Some(Some((300, Some(80)))), format!("{size:?}"));
+
+        if let Ok(report) = std::env::var("MDEDIT_REPORT") {
+            let _ = std::fs::write(report, out.join("\n") + "\n");
+        }
+    }
+
+    /// 저장·링크·새 문서·가져오기·충돌 감지를 실제로 돌려 보고 MDEDIT_REPORT 파일에 결과를 적는다.
+    /// 반드시 프로젝트 복사본을 열고 돌릴 것 (파일을 실제로 바꾼다).
+    fn run_flows(&mut self) {
+        let mut out = Vec::new();
+        let mut check = |name: &str, ok: bool, detail: String| out.push(format!("{} {name}: {detail}", if ok { "OK  " } else { "FAIL" }));
+        let cur = self.current.clone().unwrap_or_default();
+        let full = self.root.join(&cur);
+
+        // 1) 링크 넣기: 문서 끝에 `[[`를 친 것처럼
+        self.start_edit();
+        self.buffer.push_str("\n[[");
+        let n = self.buffer.chars().count();
+        self.open_picker((n - 2, n), false);
+        self.insert_link("wiki/places/jeju/aewol.md");
+        check("link", self.buffer.ends_with("\n[애월](aewol.md)"), format!("{:?}", self.buffer.lines().last()));
+        check("cursor", self.set_cursor == Some(self.buffer.chars().count()), format!("{:?}", self.set_cursor));
+
+        // 2) 선택한 글자를 링크 이름으로
+        self.buffer.push_str("\n계획");
+        let n = self.buffer.chars().count();
+        self.open_picker((n - 2, n), true);
+        self.insert_link("wiki/plans/jeju.md");
+        check("link-label", self.buffer.ends_with("\n[계획](../../plans/jeju.md)"), format!("{:?}", self.buffer.lines().last()));
+
+        // 3) 저장: 디스크에 쓰이고, 원래 줄바꿈 형식이 유지되는가
+        let was_crlf = self.crlf;
+        check("dirty", self.is_dirty(), String::new());
+        let saved = self.save(false);
+        let disk = std::fs::read_to_string(&full).unwrap_or_default();
+        check("save", saved && !self.is_dirty() && disk.contains("[애월](aewol.md)"), format!("saved={saved}"));
+        check("newline", disk.contains("\r\n") == was_crlf, format!("crlf={was_crlf}"));
+        check("no-temp", !full.with_file_name(".hallasan.md.mdedit~").exists(), String::new());
+
+        // 4) 충돌: 편집 중 밖에서 바뀌면 덮어쓰지 않는다
+        self.buffer.push_str("\n내 변경");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(&full, "밖에서 바꿈\n").unwrap();
+        self.last_poll = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        self.poll();
+        check("conflict", self.conflict && self.buffer.ends_with("내 변경"), format!("conflict={}", self.conflict));
+        let blocked = !self.save(false);
+        check("conflict-blocks-save", blocked && std::fs::read_to_string(&full).unwrap() == "밖에서 바꿈\n", String::new());
+        let forced = self.save(true);
+        check("overwrite", forced && !self.conflict && std::fs::read_to_string(&full).unwrap().contains("내 변경"), String::new());
+
+        // 5) 편집 중이 아닐 때 밖에서 바뀌면 조용히 다시 읽는다
+        self.perform(Action::ExitEdit);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(&full, "# 다시 읽기\n").unwrap();
+        self.last_poll = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        self.poll();
+        check("reload", self.source == "# 다시 읽기\n" && !self.conflict, String::new());
+
+        // 6) 새 문서: 템플릿 복사 + 날짜 채움, 편집 모드로 열림, 덮어쓰기 금지
+        self.open_new_doc("wiki/places", "seogwipo", None);
+        self.create_doc();
+        let seogwipo = self.root.join("wiki/places/seogwipo.md");
+        let text = std::fs::read_to_string(&seogwipo).unwrap_or_default();
+        check("new-doc", self.current.as_deref() == Some("wiki/places/seogwipo.md") && self.editing, format!("{:?} editing={}", self.current, self.editing));
+        check("template", text.contains("## 한 줄 요약") && text.contains(&format!("updated: {}", crate::doc::today())), String::new());
+        self.open_new_doc("wiki/places", "seogwipo.md", None);
+        self.create_doc();
+        check("no-overwrite", self.new_doc.as_ref().is_some_and(|f| f.error.is_some()), format!("{:?}", self.new_doc.as_ref().and_then(|f| f.error.clone())));
+        self.new_doc = None;
+        self.open_new_doc("../밖", "x", None);
+        self.create_doc();
+        check("no-escape", self.new_doc.as_ref().is_some_and(|f| f.error.is_some()) && !self.root.parent().unwrap().join("밖").exists(), String::new());
+        self.new_doc = None;
+
+        // 7) 저장 안 된 변경이 있으면 이동 전에 묻는다
+        self.buffer.push_str("\n안 저장");
+        self.request(Action::Navigate("wiki/index.md".into()));
+        check("confirm", self.confirm.is_some() && self.current.as_deref() == Some("wiki/places/seogwipo.md"), String::new());
+        self.confirm = None;
+        self.buffer = self.source.clone();
+
+        // 8) 가져오기: 밖의 파일을 raw/로 복사, 같은 이름은 번호를 붙인다
+        let ext = self.root.parent().unwrap().join("ext");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("메모.md"), "# 가져온 메모\n").unwrap();
+        for _ in 0..2 {
+            self.import = Some(ImportForm { sources: vec![ext.join("메모.md")], folder: "raw".into(), error: None });
+            self.do_import();
+        }
+        check("import", self.root.join("raw/메모.md").is_file() && self.root.join("raw/메모 (2).md").is_file(), format!("{:?}", self.notice));
+        check("import-open", self.current.as_deref() == Some("raw/메모 (2).md"), format!("{:?}", self.current));
+        check("import-keeps-source", ext.join("메모.md").is_file(), String::new());
+
+        // 9) 새로 만든 문서도 링크 찾기 목록에 제목으로 나온다
+        check("titles", self.titles.get("raw/메모.md").map(String::as_str) == Some("가져온 메모"), String::new());
+
+        if let Ok(report) = std::env::var("MDEDIT_REPORT") {
+            let _ = std::fs::write(report, out.join("\n") + "\n");
+        }
+    }
+
+    pub(crate) fn selftest(&mut self, ctx: &egui::Context) {
+        let Ok(shot) = std::env::var("MDEDIT_SHOT") else { return };
+        let frame = FRAME.fetch_add(1, Ordering::Relaxed);
+        if frame == 0 && std::env::var("MDEDIT_STATE").as_deref() != Ok("settings-read") {
+            // 점검은 한국어 문구를 기준으로 한다. 영어 화면은 MDEDIT_LANG=en 으로 찍는다.
+            // (settings-read는 저장된 언어가 그대로 적용됐는지 보려고 건드리지 않는다)
+            let en = std::env::var("MDEDIT_LANG").is_ok_and(|l| l == "en");
+            crate::lang::set(if en { crate::lang::Lang::En } else { crate::lang::Lang::Ko });
+        }
+        ctx.request_repaint();
+        if frame == 5 {
+            let state = std::env::var("MDEDIT_STATE").unwrap_or_default();
+            match state.as_str() {
+                "edit" => self.start_edit(),
+                "type" => {
+                    self.start_edit();
+                    self.buffer.push_str("\n새로 쓴 문장입니다. [서귀포](seogwipo.md)\n\n> 미정: 추가 확인\n");
+                }
+                "picker" => {
+                    self.start_edit();
+                    let n = self.buffer.chars().count();
+                    self.open_picker((n, n), false);
+                    if let Some(p) = self.picker.as_mut() {
+                        p.query = "jeju".into();
+                    }
+                }
+                "newdoc" => self.open_new_doc("wiki/places", "seogwipo", None),
+                "missing" => self.open_new_doc(
+                    "wiki/places",
+                    "other.md",
+                    Some(trf!("{}: wiki/places/other.md\n새로 만들까요?", "{}: wiki/places/other.md\nCreate it?", crate::missing_label())),
+                ),
+                "import" => {
+                    self.import = Some(ImportForm {
+                        sources: vec!["C:/Users/someone/Documents/메모.md".into(), "C:/Users/someone/Documents/자료 정리.md".into()],
+                        folder: "raw".into(),
+                        error: None,
+                    });
+                }
+                "confirm" => {
+                    self.start_edit();
+                    self.buffer.push('x');
+                    self.confirm = Some(Action::Close);
+                }
+                "exit" => self.request_exit(ctx),
+                "exitdirty" => {
+                    self.start_edit();
+                    self.buffer.push('x');
+                    self.request_exit(ctx);
+                }
+                "conflict" => {
+                    self.start_edit();
+                    self.buffer.push('x');
+                    self.conflict = true;
+                }
+                "flows" => self.run_flows(),
+                "imgflows" => self.run_image_flows(),
+                "treeflows" => self.run_tree_flows(),
+                "keyflows" => self.run_key_flows(),
+                "selectdir" => {
+                    self.selected = Some(("wiki/places/jeju".into(), true));
+                    self.tree_focus = true;
+                }
+                "selectblur" => {
+                    self.selected = Some(("wiki/timeline.md".into(), false));
+                    self.tree_focus = false;
+                }
+                "narrow" => {
+                    self.start_edit();
+                    self.buffer.push('x');
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(760.0, 480.0)));
+                }
+                "delete" => self.tree_command(TreeCmd::Delete("wiki/places/jeju/hallasan.md".into(), false)),
+                "deletedir" => {
+                    self.start_edit();
+                    self.buffer.push('x');
+                    self.tree_command(TreeCmd::Delete("wiki/places/jeju".into(), true));
+                }
+                "newfolder" => self.tree_command(TreeCmd::NewFolder("wiki/places".into())),
+                "rename" => self.tree_command(TreeCmd::Rename("wiki/places/jeju/hallasan.md".into(), false)),
+                "renamedir" => self.tree_command(TreeCmd::Rename("wiki/places/jeju".into(), true)),
+                "renameerr" => {
+                    self.tree_command(TreeCmd::Rename("wiki/places/jeju/hallasan.md".into(), false));
+                    if let Some(f) = self.name_form.as_mut() {
+                        f.name = "udo.md".into();
+                    }
+                    self.apply_name_form();
+                }
+                "imgdialog" => {
+                    self.start_edit();
+                    self.image_form = Some(ImageForm {
+                        paths: Vec::new(),
+                        outside: vec!["C:/Users/someone/Pictures/한라산 일출.png".into(), "C:/Users/someone/Pictures/지도.jpg".into()],
+                        folder: self.default_image_folder(),
+                        remember: false,
+                        error: None,
+                    });
+                }
+                "settings" => self.settings_open = true,
+                // 설정이 다음 실행까지 남는지: 값을 바꾸고 정상 종료한 뒤, 다음 실행에서 읽어 적는다
+                "settings-write" => {
+                    self.outside_image = OutsideImage::Copy;
+                    self.image_folder = "그림".into();
+                    self.lang_choice = crate::lang::Choice::En;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                "settings-read" => {
+                    if let Ok(report) = std::env::var("MDEDIT_REPORT") {
+                        let _ = std::fs::write(report, format!("{:?} {} lang={} now={:?} system={:?}\n", self.outside_image, self.image_folder, self.lang_choice.key(), crate::lang::get(), crate::lang::system()));
+                    }
+                }
+                "split30" | "split70" => {
+                    self.start_edit();
+                    self.split = if state == "split30" { 0.3 } else { 0.7 };
+                }
+                "splitmin" => {
+                    self.start_edit();
+                    self.split = 0.01;
+                }
+                "break" => {
+                    self.start_edit();
+                    self.buffer = "# 줄바꿈 확인\n\n첫 줄\\\n둘째 줄\\\n셋째 줄\n\n그냥 엔터\n이어 붙는 줄\n".into();
+                }
+                _ => {}
+            }
+        }
+        let waited = std::env::var("MDEDIT_WAIT_MS").ok().and_then(|s| s.parse().ok()).is_none_or(|ms: u64| START.get().is_some_and(|t| t.elapsed().as_millis() as u64 >= ms));
+        START.get_or_init(std::time::Instant::now);
+        if frame >= 25 && waited && !SHOT.swap(true, Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+                let (w, h) = (img.width() as u32, img.height() as u32);
+                let ok = image::RgbaImage::from_raw(w, h, img.as_raw().to_vec()).is_some_and(|i| i.save(&shot).is_ok());
+                std::process::exit(if ok { 0 } else { 2 });
+            })));
+        }
+    }
+}
