@@ -1,0 +1,95 @@
+# Markdown Editor
+
+[한국어](README.md) | **English**
+
+A small native Markdown viewer and editor for Windows, made for folders of notes that link to each other.
+It runs as a single `mdedit.exe` in its own window. It does not use a browser or a WebView.
+
+![Editing a note with the live preview next to the source](docs/screenshots/en-edit.png)
+
+## Features
+
+- **View and edit.** Documents open rendered. `Ctrl+E` switches to the source with a live preview beside it, and the divider between them can be dragged.
+- **Links between documents.** Click a link to follow it and use `Alt+←` / `Alt+→` to go back and forward. `Ctrl+K`, or typing `[[`, opens a search by file name or title and inserts a relative link.
+- **Documents that do not exist yet.** Links to missing documents are listed at the top of the page. Clicking such a link offers to create the document in that place.
+- **Images.** Local and web images (png, jpg, gif, webp) are shown in the page. Drop image files onto the window or use `File → Insert image`. For an image outside the project folder the editor asks whether to copy it in or link to the original path, and it can remember the answer.
+- **Image size.** Drag the handles on an image in the edit preview. The size is written into the source as `![alt|300](path)` (keep ratio) or `![alt|300x150](path)`.
+- **File list that works like Windows Explorer.** Click to select, double-click or click the arrow to expand, arrow keys to move, `F2` to rename in place, `Delete` to move to the Recycle Bin after a confirmation. Right-click for new document, new folder, rename, show in Explorer and delete.
+- **Templates.** A new document starts from the `_template.md` in its folder, if there is one, and `YYYY-MM-DD` in the template becomes today's date.
+- **Careful saving.** If a file changes on disk while you are editing it, the editor tells you and lets you choose between reloading and overwriting. It asks before discarding unsaved changes.
+- **Front matter.** YAML front matter is shown as a small table above the document.
+- **Light and dark themes, English and Korean.** The interface follows the Windows display language at first (Korean if Windows is in Korean, English otherwise). Change it under `Settings`.
+
+| Viewing | Inserting a link |
+|---|---|
+| ![A rendered note with front matter and an image](docs/screenshots/en-view.png) | ![Searching for a document to link to](docs/screenshots/en-picker.png) |
+
+## Getting it
+
+Download `mdedit.exe` from the [Releases](https://github.com/HappNJLand/Markdown-Editor/releases) page and run it. There is no installer.
+The file is not code-signed, so Windows may show a SmartScreen warning the first time.
+
+To build it yourself, install a recent stable [Rust](https://www.rust-lang.org/tools/install) toolchain (MSVC) and run:
+
+```
+cargo build --release
+```
+
+The result is `target/release/mdedit.exe`.
+
+## Opening a folder
+
+```
+mdedit.exe [folder | file.md]
+```
+
+You can also drop a folder or an `.md` file onto `mdedit.exe` or onto an open window, or use `File → Open file` / `Open folder`.
+
+The editor shows one project folder at a time. Starting from the location you give it, it walks up the folder tree and uses the first folder that contains a `wiki/` folder or a `CLAUDE.md` file. If it finds neither, it uses the location you gave it.
+Folders named `.git`, `.claude`, `node_modules`, `__pycache__`, `vendor` and `target` are left out of the list.
+
+## Try the example
+
+[`examples/en`](examples/en) is a small made-up set of travel notes that uses every feature above.
+
+```
+mdedit.exe examples\en
+```
+
+Start at `wiki/index.md`, then open `wiki/reference/formatting.md` and press `Ctrl+E` to see the source next to the result.
+
+## Keyboard
+
+| Key | Action |
+|---|---|
+| `Ctrl+E` | Switch between view and edit |
+| `Ctrl+S` | Save |
+| `Ctrl+K` or `[[` | Insert a link to another document |
+| `Ctrl+Enter` | Line break that also shows in the preview (ends the line with `\`) |
+| `Ctrl+N` | New document |
+| `Ctrl+O` | Open file |
+| `Alt+←` / `Alt+→` | Back / forward |
+| `↑` `↓` `←` `→`, `Home`, `End` | Move in the file list, collapse and expand folders |
+| `Enter` | Open the selected document, or expand or collapse the selected folder |
+| `F2` | Rename (`Enter` to confirm, `Esc` to cancel) |
+| `Delete` | Move to the Recycle Bin (asks first) |
+
+## Good to know
+
+- Windows only. It has been used on Windows 11.
+- The `|300` image size is this editor's own notation. Other Markdown renderers show it as part of the image description.
+- A quote block that starts with `미정` (Korean for "undecided") is highlighted. This comes from the notes the editor was first written for.
+- Settings are kept in `%APPDATA%\mdedit`.
+- Comments in the source code are written in Korean.
+
+## Development
+
+```
+cargo test
+```
+
+`src/doc.rs` holds the logic that does not depend on the window (file list, links, images, names) together with its tests. `src/main.rs` is the window. `src/lang.rs` holds the language switch; each piece of interface text is written in both languages where it is used. `src/selftest.rs` is a debug-only helper that drives the window through its states against a copy of `examples/ko`.
+
+## License
+
+[MIT](LICENSE)

@@ -1,95 +1,94 @@
 # Markdown Editor
 
-**English** | [한국어](README.ko.md)
+**한국어** | [English](README.en.md)
 
-A small native Markdown viewer and editor for Windows, made for folders of notes that link to each other.
-It runs as a single `mdedit.exe` in its own window. It does not use a browser or a WebView.
+서로 링크된 메모 폴더를 보고 고치기 위한 Windows용 Markdown 뷰어 겸 편집기입니다.
+`mdedit.exe` 하나로 자기 창에서 실행되며, 브라우저나 WebView를 쓰지 않습니다.
 
-![Editing a note with the live preview next to the source](docs/screenshots/en-edit.png)
+![원문 옆에 미리보기를 두고 메모를 고치는 화면](docs/screenshots/ko-edit.png)
 
-## Features
+## 기능
 
-- **View and edit.** Documents open rendered. `Ctrl+E` switches to the source with a live preview beside it, and the divider between them can be dragged.
-- **Links between documents.** Click a link to follow it and use `Alt+←` / `Alt+→` to go back and forward. `Ctrl+K`, or typing `[[`, opens a search by file name or title and inserts a relative link.
-- **Documents that do not exist yet.** Links to missing documents are listed at the top of the page. Clicking such a link offers to create the document in that place.
-- **Images.** Local and web images (png, jpg, gif, webp) are shown in the page. Drop image files onto the window or use `File → Insert image`. For an image outside the project folder the editor asks whether to copy it in or link to the original path, and it can remember the answer.
-- **Image size.** Drag the handles on an image in the edit preview. The size is written into the source as `![alt|300](path)` (keep ratio) or `![alt|300x150](path)`.
-- **File list that works like Windows Explorer.** Click to select, double-click or click the arrow to expand, arrow keys to move, `F2` to rename in place, `Delete` to move to the Recycle Bin after a confirmation. Right-click for new document, new folder, rename, show in Explorer and delete.
-- **Templates.** A new document starts from the `_template.md` in its folder, if there is one, and `YYYY-MM-DD` in the template becomes today's date.
-- **Careful saving.** If a file changes on disk while you are editing it, the editor tells you and lets you choose between reloading and overwriting. It asks before discarding unsaved changes.
-- **Front matter.** YAML front matter is shown as a small table above the document.
-- **Light and dark themes, English and Korean.** The interface follows the Windows display language at first (Korean if Windows is in Korean, English otherwise). Change it under `Settings`.
+- **보기와 편집.** 문서는 렌더링된 모습으로 열립니다. `Ctrl+E`를 누르면 원문과 미리보기가 나란히 나오고, 둘 사이의 경계선은 끌어서 옮길 수 있습니다.
+- **문서 간 링크.** 링크를 누르면 그 문서로 넘어가고 `Alt+←` / `Alt+→`로 앞뒤로 다닙니다. `Ctrl+K`를 누르거나 `[[`를 치면 파일 이름이나 제목으로 문서를 찾아 상대 경로 링크를 넣습니다.
+- **아직 없는 문서.** 없는 문서를 가리키는 링크는 문서 위쪽에 모아 보여 줍니다. 그런 링크를 누르면 그 자리에 새 문서를 만들 수 있습니다.
+- **이미지.** 로컬과 웹의 이미지(png, jpg, gif, webp)를 문서 안에 보여 줍니다. 이미지 파일을 창에 끌어다 놓거나 `파일 → 이미지 넣기`로 넣습니다. 프로젝트 폴더 밖의 이미지는 복사할지 원래 경로로 링크할지 묻고, 그 선택을 기억하게 할 수 있습니다.
+- **이미지 크기.** 편집 화면의 미리보기에서 이미지의 손잡이를 끌면 크기가 바뀝니다. 크기는 원문에 `![설명|300](경로)`(비율 유지)나 `![설명|300x150](경로)`로 적힙니다.
+- **Windows 탐색기처럼 쓰는 파일 목록.** 클릭은 선택, 더블클릭이나 화살표 클릭은 펼치기, 방향키로 이동, `F2`로 제자리에서 이름 바꾸기, `Delete`로 확인 후 휴지통에 보내기. 우클릭하면 새 문서, 새 폴더, 이름 바꾸기, 탐색기에서 보기, 삭제가 나옵니다.
+- **템플릿.** 새 문서는 그 폴더에 `_template.md`가 있으면 그 내용으로 시작하고, 템플릿의 `YYYY-MM-DD`는 오늘 날짜로 바뀝니다.
+- **조심스러운 저장.** 편집 중인 파일이 밖에서 바뀌면 알려 주고, 다시 불러올지 덮어쓸지 고르게 합니다. 저장하지 않은 변경을 버리기 전에는 묻습니다.
+- **머리말(front matter).** YAML 머리말은 문서 위에 작은 표로 보여 줍니다.
+- **밝게/어둡게, 한국어/영어.** 화면 언어는 처음에 Windows 표시 언어를 따릅니다(한국어 Windows면 한국어, 그 밖에는 영어). `설정`에서 바꿀 수 있습니다.
 
-| Viewing | Inserting a link |
+| 보기 | 링크 넣기 |
 |---|---|
-| ![A rendered note with front matter and an image](docs/screenshots/en-view.png) | ![Searching for a document to link to](docs/screenshots/en-picker.png) |
+| ![머리말과 이미지가 있는 메모를 렌더링한 화면](docs/screenshots/ko-view.png) | ![링크할 문서를 찾는 화면](docs/screenshots/ko-picker.png) |
 
-## Getting it
+## 받기
 
-Download `mdedit.exe` from the [Releases](https://github.com/HappNJLand/Markdown-Editor/releases) page and run it. There is no installer.
-The file is not code-signed, so Windows may show a SmartScreen warning the first time.
+[Releases](https://github.com/HappNJLand/Markdown-Editor/releases) 페이지에서 `mdedit.exe`를 받아 실행합니다. 설치 과정은 없습니다.
+코드 서명이 없는 파일이라 처음 실행할 때 Windows가 SmartScreen 경고를 띄울 수 있습니다.
 
-To build it yourself, install a recent stable [Rust](https://www.rust-lang.org/tools/install) toolchain (MSVC) and run:
+직접 빌드하려면 최신 안정판 [Rust](https://www.rust-lang.org/tools/install) 툴체인(MSVC)을 설치하고 다음을 실행합니다.
 
 ```
 cargo build --release
 ```
 
-The result is `target/release/mdedit.exe`.
+결과물은 `target/release/mdedit.exe`입니다.
 
-## Opening a folder
-
-```
-mdedit.exe [folder | file.md]
-```
-
-You can also drop a folder or an `.md` file onto `mdedit.exe` or onto an open window, or use `File → Open file` / `Open folder`.
-
-The editor shows one project folder at a time. Starting from the location you give it, it walks up the folder tree and uses the first folder that contains a `wiki/` folder or a `CLAUDE.md` file. If it finds neither, it uses the location you gave it.
-Folders named `.git`, `.claude`, `node_modules`, `__pycache__`, `vendor` and `target` are left out of the list.
-
-## Try the example
-
-[`examples/en`](examples/en) is a small made-up set of travel notes that uses every feature above.
+## 폴더 열기
 
 ```
-mdedit.exe examples\en
+mdedit.exe [폴더 | 파일.md]
 ```
 
-Start at `wiki/index.md`, then open `wiki/reference/formatting.md` and press `Ctrl+E` to see the source next to the result.
+폴더나 `.md` 파일을 `mdedit.exe`나 열린 창에 끌어다 놓아도 되고, `파일 → 파일 열기` / `폴더 열기`를 써도 됩니다.
 
-## Keyboard
+편집기는 한 번에 프로젝트 폴더 하나를 보여 줍니다. 받은 위치에서 위로 올라가며 `wiki/` 폴더나 `CLAUDE.md` 파일이 있는 첫 폴더를 프로젝트 폴더로 씁니다. 둘 다 없으면 받은 위치를 그대로 씁니다.
+`.git`, `.claude`, `node_modules`, `__pycache__`, `vendor`, `target` 폴더는 목록에서 빠집니다.
 
-| Key | Action |
+## 예시로 써 보기
+
+[`examples/ko`](examples/ko)는 위 기능을 모두 쓰는 가상의 여행 노트입니다.
+
+```
+mdedit.exe examples\ko
+```
+
+`wiki/index.md`에서 시작한 뒤, `wiki/reference/formatting.md`를 열고 `Ctrl+E`를 눌러 원문과 결과를 나란히 보세요.
+
+## 단축키
+
+| 키 | 동작 |
 |---|---|
-| `Ctrl+E` | Switch between view and edit |
-| `Ctrl+S` | Save |
-| `Ctrl+K` or `[[` | Insert a link to another document |
-| `Ctrl+Enter` | Line break that also shows in the preview (ends the line with `\`) |
-| `Ctrl+N` | New document |
-| `Ctrl+O` | Open file |
-| `Alt+←` / `Alt+→` | Back / forward |
-| `↑` `↓` `←` `→`, `Home`, `End` | Move in the file list, collapse and expand folders |
-| `Enter` | Open the selected document, or expand or collapse the selected folder |
-| `F2` | Rename (`Enter` to confirm, `Esc` to cancel) |
-| `Delete` | Move to the Recycle Bin (asks first) |
+| `Ctrl+E` | 보기와 편집 전환 |
+| `Ctrl+S` | 저장 |
+| `Ctrl+K` 또는 `[[` | 다른 문서로 가는 링크 넣기 |
+| `Ctrl+Enter` | 미리보기에서도 줄이 바뀌는 줄바꿈 (줄 끝에 `\`를 붙임) |
+| `Ctrl+N` | 새 문서 |
+| `Ctrl+O` | 파일 열기 |
+| `Alt+←` / `Alt+→` | 뒤로 / 앞으로 |
+| `↑` `↓` `←` `→`, `Home`, `End` | 파일 목록에서 이동, 폴더 접기와 펼치기 |
+| `Enter` | 선택한 문서 열기, 선택한 폴더 펼치기나 접기 |
+| `F2` | 이름 바꾸기 (`Enter` 확정, `Esc` 취소) |
+| `Delete` | 휴지통으로 보내기 (먼저 묻습니다) |
 
-## Good to know
+## 알아 둘 점
 
-- Windows only. It has been used on Windows 11.
-- The `|300` image size is this editor's own notation. Other Markdown renderers show it as part of the image description.
-- A quote block that starts with `미정` (Korean for "undecided") is highlighted. This comes from the notes the editor was first written for.
-- Settings are kept in `%APPDATA%\mdedit`.
-- Comments in the source code are written in Korean.
+- Windows 전용입니다. Windows 11에서 써 왔습니다.
+- 이미지 크기를 적는 `|300`은 이 편집기만의 표기입니다. 다른 Markdown 렌더러에서는 이미지 설명의 일부로 보입니다.
+- `미정`으로 시작하는 인용 블록은 눈에 띄게 강조됩니다.
+- 설정은 `%APPDATA%\mdedit`에 저장됩니다.
 
-## Development
+## 개발
 
 ```
 cargo test
 ```
 
-`src/doc.rs` holds the logic that does not depend on the window (file list, links, images, names) together with its tests. `src/main.rs` is the window. `src/lang.rs` holds the language switch; each piece of interface text is written in both languages where it is used. `src/selftest.rs` is a debug-only helper that drives the window through its states against a copy of `examples/ko`.
+`src/doc.rs`에는 창과 무관한 로직(파일 목록, 링크, 이미지, 이름)과 그 테스트가 있습니다. `src/main.rs`는 창입니다. `src/lang.rs`는 언어 전환을 맡고, 화면 문구는 쓰는 자리에 두 언어를 나란히 적습니다. `src/selftest.rs`는 디버그 빌드 전용으로, `examples/ko`의 복사본을 열어 화면 상태를 차례로 만들어 보는 점검 코드입니다.
 
-## License
+## 라이선스
 
 [MIT](LICENSE)
