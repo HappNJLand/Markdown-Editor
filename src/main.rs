@@ -393,6 +393,12 @@ struct Viewer {
     last_poll: Instant,
     reveal_current: bool,
     scroll_to_top: bool,
+    /// 편집 화면의 편집 칸과 미리보기를 다음에 그릴 때 맨 위로 되돌린다. 문서를 열 때 세운다.
+    /// (두 칸의 스크롤 위치는 egui가 기억하므로, 되돌리지 않으면 앞 문서나 지난 실행의 위치에서 시작한다)
+    editor_to_top: bool,
+    preview_to_top: bool,
+    /// 편집 칸과 미리보기의 세로 스크롤 위치 (점검에서 읽는다)
+    pane_scroll: [f32; 2],
     last_title: String,
 }
 
@@ -483,6 +489,9 @@ impl Viewer {
             last_poll: Instant::now(),
             reveal_current: true,
             scroll_to_top: true,
+            editor_to_top: true,
+            preview_to_top: true,
+            pane_scroll: [0.0; 2],
             last_title: String::new(),
         };
         // 받은 것이 없으면 지난번에 열어 둔 폴더를 다시 연다. 그것도 없거나 사라졌으면 빈 화면으로 시작한다.
@@ -641,6 +650,8 @@ impl Viewer {
         self.find.stamp = 0;
         self.reveal_current = true;
         self.scroll_to_top = true;
+        self.editor_to_top = true;
+        self.preview_to_top = true;
         self.notice = None;
         self.check_edit_after_nav();
     }
@@ -2300,11 +2311,16 @@ impl Viewer {
 
         let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(layout));
         right_ui.set_clip_rect(right);
-        egui::ScrollArea::vertical().id_salt("preview").auto_shrink([false, false]).show(&mut right_ui, |ui| {
+        let mut preview = egui::ScrollArea::vertical().id_salt("preview").auto_shrink([false, false]);
+        if std::mem::take(&mut self.preview_to_top) {
+            preview = preview.vertical_scroll_offset(0.0);
+        }
+        let preview = preview.show(&mut right_ui, |ui| {
             ui.add_space(4.0);
             self.doc_body(ui);
             ui.add_space(60.0);
         });
+        self.pane_scroll[1] = preview.state.clamped_offset().y;
         ui.allocate_rect(area, egui::Sense::hover());
     }
 
@@ -2330,7 +2346,11 @@ impl Viewer {
             self.focus_editor = false;
             ctx.memory_mut(|m| m.request_focus(id));
         }
-        egui::ScrollArea::vertical().id_salt("editor").auto_shrink([false, false]).show(ui, |ui| {
+        let mut scroll = egui::ScrollArea::vertical().id_salt("editor").auto_shrink([false, false]);
+        if std::mem::take(&mut self.editor_to_top) {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        let area = scroll.show(ui, |ui| {
             let out = egui::TextEdit::multiline(&mut self.buffer)
                 .id(id)
                 .desired_width(f32::INFINITY)
@@ -2399,6 +2419,7 @@ impl Viewer {
                 }
             }
         });
+        self.pane_scroll[0] = area.state.clamped_offset().y;
     }
 
     fn doc_body(&mut self, ui: &mut egui::Ui) {

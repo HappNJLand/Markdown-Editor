@@ -5,6 +5,7 @@
 //!   MDEDIT_STATE=view|edit|type|picker|newdoc|missing|import|confirm|conflict|imgdialog|settings|...
 //!   MDEDIT_WAIT_MS=<찍기 전에 기다릴 시간> (웹 이미지처럼 늦게 뜨는 것용)
 //! 키 입력 점검(breakkeys)은 실제 입력과 같은 순서로 이벤트를 넣는다. MDEDIT_WAIT_MS=6000 정도로 끝까지 돌 시간을 준다.
+//! 스크롤 점검(scrolltop)은 휠 이벤트를 넣는다. MDEDIT_WAIT_MS=9000 정도를 준다.
 //! 찾기 점검(findflows)과 찾기 화면(find-view, find-edit, find-none, find-folder)도 있다.
 //! 동작 점검(flows, imgflows)은 MDEDIT_REPORT=<결과 파일>에 적는다. 예시 프로젝트(examples/ko)의 복사본에서만 돌릴 것.
 use crate::{Action, DeleteForm, ImageForm, ImportForm, OutsideImage, TreeCmd, Viewer};
@@ -784,6 +785,84 @@ impl Viewer {
         }
     }
 
+    /// 문서를 열면 편집 칸과 미리보기가 맨 위에서 시작하는지 본다 (MDEDIT_STATE=scrolltop).
+    /// 휠 이벤트로 두 칸을 내린 뒤 문서를 열어 본다. 같은 문서에서 보기와 편집을 오갈 때는 위치가 남아야 한다.
+    fn scroll_script(&mut self, raw: &mut egui::RawInput) {
+        static OUT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        static KEPT: AtomicU32 = AtomicU32::new(0);
+        const LONG: &str = "wiki/reference/formatting.md";
+        const SHORT: &str = "wiki/places/jeju/hallasan.md";
+        let frame = FRAME.load(Ordering::Relaxed);
+        if frame < 8 {
+            return;
+        }
+        raw.focused = true;
+        // 휠 스크롤은 여러 프레임에 걸쳐 움직이므로 단계 사이를 넉넉히 둔다
+        if (frame - 8) % 30 != 0 {
+            return;
+        }
+        let check = |name: &str, ok: bool, detail: String| OUT.lock().unwrap().push(format!("{} {name}: {detail}", if ok { "OK  " } else { "FAIL" }));
+        // 창 왼쪽 3분의 1 지점은 편집 칸, 오른쪽 끝 가까이는 미리보기다
+        let width = raw.screen_rect.map_or(1400.0, |r| r.width());
+        let mut wheel = |x: f32| {
+            raw.events.push(egui::Event::PointerMoved(egui::pos2(x, 400.0)));
+            raw.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -120.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            });
+        };
+        let y = self.pane_scroll;
+        match (frame - 8) / 30 {
+            0 => {
+                self.show_doc(LONG.into());
+                self.start_edit();
+            }
+            1 => wheel(width - 200.0),
+            2 => wheel(width / 3.0),
+            // 보기 모드에서 다른 문서를 거쳐 돌아와 편집 모드에 들어간다
+            3 => {
+                check("scrolled", y[0] > 1.0 && y[1] > 1.0, format!("{y:?}"));
+                self.editing = false;
+                self.show_doc(SHORT.into());
+            }
+            4 => {
+                self.show_doc(LONG.into());
+                self.start_edit();
+            }
+            5 => {
+                check("top-after-reopen", self.editing && y == [0.0, 0.0], format!("{y:?}"));
+                wheel(width - 200.0);
+            }
+            // 편집 모드인 채로 다른 문서를 연다
+            6 => {
+                check("scrolled-again", y[1] > 1.0, format!("{y:?}"));
+                self.show_doc(SHORT.into());
+            }
+            7 => {
+                check("top-after-switch", self.editing && y[1] == 0.0, format!("{y:?}"));
+                wheel(width - 200.0);
+            }
+            // 같은 문서에서 보기와 편집을 오가면 미리보기 위치가 남는다
+            8 => {
+                check("scrolled-short", y[1] > 1.0, format!("{y:?}"));
+                KEPT.store(y[1].to_bits(), Ordering::Relaxed);
+                self.editing = false;
+            }
+            9 => self.start_edit(),
+            10 => {
+                let kept = f32::from_bits(KEPT.load(Ordering::Relaxed));
+                check("kept-on-toggle", self.editing && (y[1] - kept).abs() < 0.5, format!("{y:?} {kept}"));
+                if let Ok(p) = std::env::var("MDEDIT_REPORT") {
+                    let _ = std::fs::write(p, OUT.lock().unwrap().join("\n") + "\n");
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Ctrl+Enter 줄바꿈을 실제 키 입력과 같은 이벤트 순서로 점검한다 (MDEDIT_STATE=breakkeys).
     /// 한글은 조합 중인 글자(Preedit)가 다음 키를 누르는 순간 확정(Commit)되고, 그 키가 같은 프레임에 뒤따라 들어온다.
     pub(crate) fn selftest_input(&mut self, raw: &mut egui::RawInput) {
@@ -794,6 +873,10 @@ impl Viewer {
             Ok("breakkeys") => {}
             Ok("findkeys") => {
                 self.find_key_script(raw);
+                return;
+            }
+            Ok("scrolltop") => {
+                self.scroll_script(raw);
                 return;
             }
             // 편집 영역의 글을 모두 선택해 복사한다. 밖에서 Windows 클립보드를 읽어 같은지 본다.
