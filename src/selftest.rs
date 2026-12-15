@@ -796,6 +796,19 @@ impl Viewer {
                 self.find_key_script(raw);
                 return;
             }
+            // 편집 영역의 글을 모두 선택해 복사한다. 밖에서 Windows 클립보드를 읽어 같은지 본다.
+            Ok("copy") => {
+                raw.focused = true;
+                match FRAME.load(Ordering::Relaxed) {
+                    10 => {
+                        self.find.select = Some((0, self.buffer.chars().count()));
+                        self.focus_editor = true;
+                    }
+                    16 => raw.events.push(egui::Event::Copy),
+                    _ => {}
+                }
+                return;
+            }
             _ => return,
         }
         use egui::{Event, ImeEvent, Key, Modifiers};
@@ -876,7 +889,7 @@ impl Viewer {
         if frame == 5 {
             let state = std::env::var("MDEDIT_STATE").unwrap_or_default();
             match state.as_str() {
-                "edit" | "breakkeys" | "findkeys" => self.start_edit(),
+                "edit" | "breakkeys" | "copy" | "findkeys" => self.start_edit(),
                 "type" => {
                     self.start_edit();
                     self.buffer.push_str("\n새로 쓴 문장입니다. [서귀포](seogwipo.md)\n\n> 미정: 추가 확인\n");
