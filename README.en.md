@@ -14,7 +14,7 @@ It runs as a single `mdedit.exe` in its own window. It does not use a browser or
 - **Find and replace.** `Ctrl+F` finds in the current document, highlights every match, and `Enter` / `Shift+Enter` step through them. `Ctrl+H` opens the replace row (from view mode it switches to edit mode). Set the scope to `Whole folder`, or press `Ctrl+Shift+F`, to search every document in the open folder; matches are listed per document in a results panel at the bottom, and clicking one opens that document at the match. Replace only applies to the open document.
 - **Documents that do not exist yet.** Links to missing documents are listed at the top of the page. Clicking such a link offers to create the document in that place.
 - **Images.** Local and web images (png, jpg, gif, webp, bmp, svg) are shown in the page. An svg is drawn as a still picture and stays sharp at any size. Drop image files onto the window or use `File → Insert image`. For an image outside the project folder the editor asks whether to copy it in or link to the original path, and it can remember the answer.
-- **Image size.** Drag the handles on an image in the edit preview. The size is written into the source as `![alt|300](path)` (keep ratio) or `![alt|300x150](path)`.
+- **Image size.** Drag the handles on an image in the edit preview. The size is written into the source as `<img src="path" alt="alt" width="300">` (keep ratio), with `height="150"` added when width and height are set separately. Other Markdown tools such as GitHub show it at the same size.
 - **File list that works like Windows Explorer.** Click to select, double-click or click the arrow to expand, arrow keys to move, `F2` to rename in place, `Delete` to move to the Recycle Bin after a confirmation. Right-click for new document, new folder, rename, show in Explorer and delete.
 - **Templates.** A new document starts from the `_template.md` in its folder, if there is one, and `YYYY-MM-DD` in the template becomes today's date.
 - **Careful saving.** If a file changes on disk while you are editing it, the editor tells you and lets you choose between reloading and overwriting. It asks before discarding unsaved changes.
@@ -84,7 +84,8 @@ Start at `wiki/index.md`, then open `wiki/reference/formatting.md` and press `Ct
 ## Good to know
 
 - Windows only. It has been used on Windows 11.
-- The `|300` image size is this editor's own notation. Other Markdown renderers show it as part of the image description.
+- Markdown has no syntax for image size, so a sized image is written as an HTML `<img>` tag. The older `![alt|300](path)` notation is still read, and becomes `<img>` when you resize that image again.
+- Only an image that is alone on its line can be resized.
 - A quote block that starts with `미정` (Korean for "undecided") is highlighted. This comes from the notes the editor was first written for.
 - Settings are kept in `%APPDATA%\mdedit`.
 - Comments in the source code are written in Korean.

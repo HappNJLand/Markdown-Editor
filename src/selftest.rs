@@ -380,16 +380,16 @@ impl Viewer {
         if let Some(line) = line {
             self.apply_resize(line, Some((150, None)));
         }
-        check("resize", self.buffer.contains("\n![사진|150](images/outside.png)\n") && self.buffer.starts_with("---\ntype: x\n---\n# 제목\n"), format!("{line:?}"));
+        check("resize", self.buffer.contains("\n<img src=\"images/outside.png\" alt=\"사진\" width=\"150\">\n") && self.buffer.starts_with("---\ntype: x\n---\n# 제목\n"), format!("{line:?}"));
         if let Some(line) = line {
             self.apply_resize(line, None);
         }
         check("resize-reset", self.buffer == text, String::new());
-        // 가로·세로를 따로 정하면 `가로x세로`로 적는다
+        // 가로·세로를 따로 정하면 `height`도 적는다
         if let Some(line) = line {
             self.apply_resize(line, Some((300, Some(80))));
         }
-        check("resize-free", self.buffer.contains("\n![사진|300x80](images/outside.png)\n"), String::new());
+        check("resize-free", self.buffer.contains("\n<img src=\"images/outside.png\" alt=\"사진\" width=\"300\" height=\"80\">\n"), String::new());
         let text2 = self.buffer.clone();
         self.render_text(&text2);
         let size = self.segments.iter().find_map(|s| match s {

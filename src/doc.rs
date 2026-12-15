@@ -210,10 +210,11 @@ pub enum Segment {
 /// 이미지에 지정한 크기(px): (가로, 세로). 세로가 없으면 원본 비율을 따른다. 전체가 없으면 원본 크기.
 pub type ImageSize = Option<(u32, Option<u32>)>;
 
-/// 한 줄에 혼자 있는 이미지 `![설명|가로](주소)` 또는 `![설명|가로x세로](주소)`
+/// 한 줄에 혼자 있는 이미지: `![설명](주소)`, 또는 크기를 적은 `<img src="주소" alt="설명" width="가로">`.
+/// 예전 표기 `![설명|가로](주소)`, `![설명|가로x세로](주소)`도 읽는다.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageRef {
-    /// `|크기`를 뗀 설명
+    /// 크기 표시를 뗀 설명
     pub alt: String,
     pub url: String,
     pub size: ImageSize,
@@ -754,8 +755,8 @@ fn stem_ext(file_name: &str) -> (&str, &str) {
     }
 }
 
-/// 줄 전체가 이미지 하나(`![설명](주소)`, 앞 공백 3칸까지)면 (설명의 바이트 구간, 주소)를 돌려준다.
-fn image_parts(line: &str) -> Option<(std::ops::Range<usize>, &str)> {
+/// 줄 전체가 이미지 하나(`![설명](주소)`, 앞 공백 3칸까지)면 (설명의 바이트 구간, 주소, 제목)을 돌려준다.
+fn image_parts(line: &str) -> Option<(std::ops::Range<usize>, &str, Option<&str>)> {
     let indent = line.len() - line.trim_start_matches(' ').len();
     if indent > 3 {
         return None;
@@ -782,7 +783,110 @@ fn image_parts(line: &str) -> Option<(std::ops::Range<usize>, &str)> {
     if url.is_empty() || !(tail.is_empty() || titled) {
         return None;
     }
-    Some((alt, url))
+    Some((alt, url, titled.then(|| &tail[1..tail.len() - 1])))
+}
+
+/// 줄 전체가 `<img ...>` 태그 하나(앞 공백 3칸까지)면 그 속성들을 적힌 순서대로 돌려준다.
+/// 이름은 소문자로, 값은 `&quot;` 같은 표기를 푼 글자로.
+fn img_attrs(line: &str) -> Option<Vec<(String, Option<String>)>> {
+    if line.len() - line.trim_start_matches(' ').len() > 3 {
+        return None;
+    }
+    let t = line.trim();
+    if !t.get(..4)?.eq_ignore_ascii_case("<img") {
+        return None;
+    }
+    let inner = t[4..].strip_suffix('>')?;
+    let inner = inner.strip_suffix('/').unwrap_or(inner);
+    if !inner.starts_with([' ', '\t']) {
+        return None;
+    }
+    let mut attrs = Vec::new();
+    let mut rest = inner.trim_start();
+    while !rest.is_empty() {
+        let end = rest.find(|c: char| c == '=' || c.is_whitespace()).unwrap_or(rest.len());
+        let name = &rest[..end];
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')) {
+            return None;
+        }
+        rest = rest[end..].trim_start();
+        let mut value = None;
+        if let Some(v) = rest.strip_prefix('=') {
+            let v = v.trim_start();
+            let (text, after) = match v.chars().next() {
+                Some(q @ ('"' | '\'')) => {
+                    let close = v[1..].find(q)?;
+                    (&v[1..1 + close], &v[close + 2..])
+                }
+                _ => {
+                    let e = v.find(char::is_whitespace).unwrap_or(v.len());
+                    if e == 0 || v[..e].contains(['<', '>', '"', '\'']) {
+                        return None;
+                    }
+                    (&v[..e], &v[e..])
+                }
+            };
+            value = Some(unescape_attr(text));
+            rest = after.trim_start();
+        }
+        attrs.push((name.to_ascii_lowercase(), value));
+    }
+    Some(attrs)
+}
+
+fn attr<'a>(attrs: &'a [(String, Option<String>)], name: &str) -> Option<&'a str> {
+    attrs.iter().find(|(n, _)| n == name).and_then(|(_, v)| v.as_deref())
+}
+
+/// `<img>`의 `width`, `height`에 적힌 픽셀 크기. 퍼센트처럼 픽셀이 아닌 값은 크기가 없는 것으로 본다.
+fn img_size(attrs: &[(String, Option<String>)]) -> ImageSize {
+    let px = |name: &str| {
+        let s = attr(attrs, name)?.trim();
+        let s = s.strip_suffix("px").unwrap_or(s).trim();
+        (!s.is_empty() && s.len() <= 5 && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u32>().ok()).flatten().filter(|n| *n > 0)
+    };
+    px("width").map(|w| (w, px("height")))
+}
+
+/// 속성들로 `<img>` 줄을 만든다. 크기는 다른 속성 뒤에 적는다.
+fn img_line(indent: &str, attrs: &[(String, Option<String>)], size: ImageSize) -> String {
+    let mut s = format!("{indent}<img");
+    for (name, value) in attrs.iter().filter(|(n, _)| n != "width" && n != "height") {
+        s.push(' ');
+        s.push_str(name);
+        if let Some(v) = value {
+            s.push_str(&format!("=\"{}\"", escape_attr(v)));
+        }
+    }
+    if let Some((w, h)) = size {
+        s.push_str(&format!(" width=\"{w}\""));
+        if let Some(h) = h {
+            s.push_str(&format!(" height=\"{h}\""));
+        }
+    }
+    s.push('>');
+    s
+}
+
+fn escape_attr(v: &str) -> String {
+    v.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn unescape_attr(v: &str) -> String {
+    v.replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// 마크다운에서 문장 부호 앞에 붙인 `\`를 뗀다 (`\[` → `[`).
+fn unescape_markdown(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek().is_some_and(|n| n.is_ascii_punctuation()) {
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// 설명 끝의 `|가로` 또는 `|가로x세로`를 뗀다.
@@ -805,21 +909,50 @@ fn split_alt_size(alt: &str) -> (&str, ImageSize) {
 
 /// 줄 전체가 이미지 하나면 (설명, 크기, 주소)
 pub fn parse_image_line(line: &str) -> Option<(String, ImageSize, String)> {
-    let (alt, url) = image_parts(line)?;
-    let (alt, size) = split_alt_size(&line[alt]);
-    Some((alt.to_string(), size, url.to_string()))
+    if let Some((alt, url, _)) = image_parts(line) {
+        let (alt, size) = split_alt_size(&line[alt]);
+        return Some((alt.to_string(), size, url.to_string()));
+    }
+    let attrs = img_attrs(line)?;
+    let url = attr(&attrs, "src")?.trim();
+    if url.is_empty() {
+        return None;
+    }
+    Some((attr(&attrs, "alt").unwrap_or("").to_string(), img_size(&attrs), url.to_string()))
 }
 
 /// 이미지 줄의 크기를 바꾼다(`None`이면 크기 표시를 지운다). 이미지 줄이 아니면 `None`.
+///
+/// 마크다운에는 이미지 크기를 적는 문법이 없어서, 크기는 다른 도구들도 읽는 `<img ... width="300">`으로 적는다.
+/// 크기를 지우면 `![설명](주소)`로 돌아간다.
 pub fn set_image_size(line: &str, size: ImageSize) -> Option<String> {
-    let (alt, _) = image_parts(line)?;
-    let (base, _) = split_alt_size(&line[alt.clone()]);
-    let new_alt = match size {
-        Some((w, Some(h))) => format!("{base}|{w}x{h}"),
-        Some((w, None)) => format!("{base}|{w}"),
-        None => base.to_string(),
-    };
-    Some(format!("{}{}{}", &line[..alt.start], new_alt, &line[alt.end..]))
+    let indent = &line[..line.len() - line.trim_start_matches(' ').len()];
+    if let Some((alt, url, title)) = image_parts(line) {
+        let (base, _) = split_alt_size(&line[alt.clone()]);
+        if size.is_none() {
+            return Some(format!("{}{}{}", &line[..alt.start], base, &line[alt.end..]));
+        }
+        let mut attrs = vec![("src".to_string(), Some(url.to_string())), ("alt".to_string(), Some(unescape_markdown(base)))];
+        if let Some(t) = title {
+            attrs.push(("title".to_string(), Some(t.to_string())));
+        }
+        return Some(img_line(indent, &attrs, size));
+    }
+    let attrs = img_attrs(line)?;
+    let url = attr(&attrs, "src")?.trim();
+    if url.is_empty() {
+        return None;
+    }
+    // 크기를 지울 때, 마크다운으로 적을 수 있는 속성만 있으면 `![설명](주소)`로 되돌린다
+    let plain = attrs.iter().all(|(n, _)| matches!(n.as_str(), "src" | "alt" | "title" | "width" | "height"));
+    if size.is_some() || !plain {
+        return Some(img_line(indent, &attrs, size));
+    }
+    let mut md = image_markdown(attr(&attrs, "alt").unwrap_or(""), url);
+    if let Some(t) = attr(&attrs, "title").filter(|t| !t.is_empty() && !t.contains('"')) {
+        md.insert_str(md.len() - 1, &format!(" \"{t}\""));
+    }
+    Some(format!("{indent}{md}"))
 }
 
 /// 글의 `line`번째 줄(0부터)을 `f`가 돌려준 줄로 바꾼다. 바꿨으면 `true`.
@@ -1021,16 +1154,39 @@ mod tests {
         assert_eq!(parse_image_line("![한라산|0x10](a.png)"), Some(("한라산|0x10".into(), None, "a.png".into())));
         assert_eq!(parse_image_line("![3x4 격자](a.png)"), Some(("3x4 격자".into(), None, "a.png".into())));
 
-        assert_eq!(set_image_size("![한라산](a.png)", Some((300, None))).unwrap(), "![한라산|300](a.png)");
-        assert_eq!(set_image_size("![한라산|300](<a b.png> \"t\")", Some((150, None))).unwrap(), "![한라산|150](<a b.png> \"t\")");
-        assert_eq!(set_image_size("![한라산|300](a.png)", Some((300, Some(80)))).unwrap(), "![한라산|300x80](a.png)");
-        assert_eq!(set_image_size("![한라산|300x80](a.png)", Some((200, None))).unwrap(), "![한라산|200](a.png)");
+        // 크기는 `<img>`로 적는다. 예전 `|크기` 표기는 크기를 바꿀 때 `<img>`로 넘어간다.
+        assert_eq!(set_image_size("![한라산](a.png)", Some((300, None))).unwrap(), "<img src=\"a.png\" alt=\"한라산\" width=\"300\">");
+        assert_eq!(set_image_size("![한라산|300](<a b.png> \"t\")", Some((150, None))).unwrap(), "<img src=\"a b.png\" alt=\"한라산\" title=\"t\" width=\"150\">");
+        assert_eq!(set_image_size("![한라산|300](a.png)", Some((300, Some(80)))).unwrap(), "<img src=\"a.png\" alt=\"한라산\" width=\"300\" height=\"80\">");
+        assert_eq!(set_image_size("  ![a\\[1\\] \"b\" & c](a.png)", Some((9, None))).unwrap(), "  <img src=\"a.png\" alt=\"a[1] &quot;b&quot; &amp; c\" width=\"9\">");
         assert_eq!(set_image_size("![한라산|300x80](a.png)", None).unwrap(), "![한라산](a.png)");
         assert_eq!(set_image_size("그냥 글", Some((1, None))), None);
 
+        // `<img>` 줄 읽기: 속성 순서와 따옴표 종류는 가리지 않는다
+        assert_eq!(parse_image_line("<img src=\"a.png\" alt=\"한라산\" width=\"300\">"), Some(("한라산".into(), Some((300, None)), "a.png".into())));
+        assert_eq!(parse_image_line("  <IMG width='300' height=\"80px\" alt='a &quot;b&quot; &amp; c' src='img/a b.png' />"), Some(("a \"b\" & c".into(), Some((300, Some(80))), "img/a b.png".into())));
+        assert_eq!(parse_image_line("<img src=a.png width=120>"), Some(("".into(), Some((120, None)), "a.png".into())));
+        assert_eq!(parse_image_line("<img src=\"a.png\" width=\"50%\">"), Some(("".into(), None, "a.png".into())));
+        assert_eq!(parse_image_line("<img src=\"a.png\" height=\"80\">"), Some(("".into(), None, "a.png".into())));
+        assert_eq!(parse_image_line("<img alt=\"a\">"), None);
+        assert_eq!(parse_image_line("<img src=\"a.png\"> 뒤에 글"), None);
+        assert_eq!(parse_image_line("<img src=\"a.png\"><img src=\"b.png\">"), None);
+        assert_eq!(parse_image_line("글 <img src=\"a.png\">"), None);
+        assert_eq!(parse_image_line("<imgx src=\"a.png\">"), None);
+        assert_eq!(parse_image_line("    <img src=\"a.png\">"), None);
+
+        // `<img>` 줄의 크기 바꾸기: 다른 속성은 그대로 두고, 크기를 지우면 마크다운으로 돌아간다
+        assert_eq!(set_image_size("<img src=\"a.png\" alt=\"한라산\" width=\"300\" height=\"80\">", Some((200, None))).unwrap(), "<img src=\"a.png\" alt=\"한라산\" width=\"200\">");
+        assert_eq!(set_image_size("<img width=\"300\" src=\"a.png\" align=\"right\">", Some((200, Some(50)))).unwrap(), "<img src=\"a.png\" align=\"right\" width=\"200\" height=\"50\">");
+        assert_eq!(set_image_size("<img src=\"a b.png\" alt=\"a[1]\" title=\"t\" width=\"300\">", None).unwrap(), "![a\\[1\\]](<a b.png> \"t\")");
+        assert_eq!(set_image_size("<img src=\"a.png\" align=\"right\" width=\"300\">", None).unwrap(), "<img src=\"a.png\" align=\"right\">");
+        // 적은 줄을 다시 읽으면 같은 값이 나온다
+        let line = set_image_size("![a\\[1\\] \"b\"](<a b.png>)", Some((120, Some(60)))).unwrap();
+        assert_eq!(parse_image_line(&line), Some(("a[1] \"b\"".into(), Some((120, Some(60))), "a b.png".into())));
+
         let mut s = String::from("# 제목\n![a](a.png)\n끝");
         assert!(rewrite_line(&mut s, 1, |l| set_image_size(l, Some((80, None)))));
-        assert_eq!(s, "# 제목\n![a|80](a.png)\n끝");
+        assert_eq!(s, "# 제목\n<img src=\"a.png\" alt=\"a\" width=\"80\">\n끝");
         assert!(!rewrite_line(&mut s, 0, |l| set_image_size(l, Some((80, None)))));
         assert!(!rewrite_line(&mut s, 9, |l| set_image_size(l, Some((80, None)))));
 
@@ -1043,6 +1199,9 @@ mod tests {
         let segs = split_segments("글\n\n![a|50](a.png)\n\n```\n![b](b.png)\n```\n");
         assert_eq!(segs.len(), 3);
         assert_eq!(segs[1], Segment::Image(ImageRef { alt: "a".into(), url: "a.png".into(), size: Some((50, None)), line: 2 }));
+        let segs = split_segments("글\n<img src=\"a.png\" alt=\"a\" width=\"50\">\n\n```\n<img src=\"b.png\">\n```\n");
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[1], Segment::Image(ImageRef { alt: "a".into(), url: "a.png".into(), size: Some((50, None)), line: 1 }));
     }
 
     #[test]

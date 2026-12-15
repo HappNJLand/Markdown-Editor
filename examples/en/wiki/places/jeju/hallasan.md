@@ -8,7 +8,7 @@ tags: [mountain, hiking]
 ## Summary
 A 1,947 m mountain rising in the middle of Jeju. It takes one full day of this trip.
 
-![Sunrise over Hallasan|360](hallasan.png)
+<img src="hallasan.png" alt="Sunrise over Hallasan" width="360">
 
 ## Basics
 - Location: center of Jeju Island

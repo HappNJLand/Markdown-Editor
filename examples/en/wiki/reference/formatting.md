@@ -39,9 +39,9 @@ fn main() {
 ```
 
 ## Images
-Write a width after `|`, as in `![alt|360](path)`, to show the image at that size. You can also drag the handles in the edit preview.
+Insert an image with `![alt](path)`. To set its size, drag the handles in the edit preview; the line then becomes `<img src="path" alt="alt" width="240">`. Markdown has no syntax for image size, so the size is written as an HTML tag that other tools read too.
 
-![Sunrise over Hallasan|240](../places/jeju/hallasan.png)
+<img src="../places/jeju/hallasan.png" alt="Sunrise over Hallasan" width="240">
 
 ## Links
 - Another document: [Hallasan](../places/jeju/hallasan.md)
