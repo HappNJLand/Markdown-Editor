@@ -4,6 +4,7 @@
 //!   MDEDIT_SHOT=<png 경로>
 //!   MDEDIT_STATE=view|edit|type|picker|newdoc|missing|import|confirm|conflict|imgdialog|settings|...
 //!   MDEDIT_WAIT_MS=<찍기 전에 기다릴 시간> (웹 이미지처럼 늦게 뜨는 것용)
+//! 키 입력 점검(breakkeys)은 실제 입력과 같은 순서로 이벤트를 넣는다. MDEDIT_WAIT_MS=6000 정도로 끝까지 돌 시간을 준다.
 //! 동작 점검(flows, imgflows)은 MDEDIT_REPORT=<결과 파일>에 적는다. 예시 프로젝트(examples/ko)의 복사본에서만 돌릴 것.
 use crate::{Action, DeleteForm, ImageForm, ImportForm, OutsideImage, TreeCmd, Viewer};
 use eframe::egui;
@@ -537,6 +538,77 @@ impl Viewer {
         }
     }
 
+    /// Ctrl+Enter 줄바꿈을 실제 키 입력과 같은 이벤트 순서로 점검한다 (MDEDIT_STATE=breakkeys).
+    /// 한글은 조합 중인 글자(Preedit)가 다음 키를 누르는 순간 확정(Commit)되고, 그 키가 같은 프레임에 뒤따라 들어온다.
+    pub(crate) fn selftest_input(&mut self, raw: &mut egui::RawInput) {
+        if std::env::var("MDEDIT_SHOT").is_err() || std::env::var("MDEDIT_STATE").as_deref() != Ok("breakkeys") {
+            return;
+        }
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        let pre = |t: &str| Event::Ime(ImeEvent::Preedit { text: t.into(), active_range_chars: None });
+        let commit = |t: &str| Event::Ime(ImeEvent::Commit(t.into()));
+        let text = |t: &str| Event::Text(t.into());
+        let enter = |modifiers| Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed: true, repeat: false, modifiers };
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let brk = "\\\n";
+        // (이름, 프레임마다 넣을 이벤트 묶음, 기대하는 본문)
+        let cases: Vec<(&str, Vec<Vec<Event>>, String)> = vec![
+            ("english", vec![vec![text("abc")], vec![enter(ctrl)], vec![text("def")]], format!("startabc{brk}def")),
+            ("hangul-composing", vec![vec![pre("한")], vec![commit("한"), enter(ctrl)], vec![pre("글")], vec![commit("글")]], format!("start한{brk}글")),
+            ("hangul-committed", vec![vec![pre("한")], vec![commit("한")], vec![enter(ctrl)], vec![pre("글")], vec![commit("글")]], format!("start한{brk}글")),
+            ("hangul-key-first", vec![vec![pre("한")], vec![enter(ctrl)], vec![commit("한")], vec![pre("글")], vec![commit("글")]], format!("start한{brk}글")),
+            ("hangul-twice", vec![vec![pre("한")], vec![commit("한"), enter(ctrl)], vec![enter(ctrl)], vec![pre("글")], vec![commit("글")]], format!("start한{brk}\n글")),
+            ("plain-enter", vec![vec![pre("한")], vec![commit("한"), enter(Modifiers::NONE)], vec![pre("글")], vec![commit("글")]], "start한\n글".to_string()),
+        ];
+        const SPAN: u32 = 24;
+        let frame = FRAME.load(Ordering::Relaxed);
+        if frame < 8 {
+            return;
+        }
+        raw.focused = true;
+        let (idx, at) = (((frame - 8) / SPAN) as usize, (frame - 8) % SPAN);
+        static OUT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        // 마지막으로 Ctrl+K: 조합 중에 눌러도 링크가 확정된 글자 뒤에 들어가야 한다
+        if idx == cases.len() {
+            let key = Event::Key { key: Key::K, physical_key: Some(Key::K), pressed: true, repeat: false, modifiers: ctrl };
+            match at {
+                0 => {
+                    self.buffer = "start".into();
+                    self.set_cursor = Some(5);
+                }
+                4 => raw.events.push(pre("한")),
+                6 => raw.events.extend([commit("한"), key]),
+                12 => {
+                    let range = self.picker.as_ref().map(|p| p.range);
+                    OUT.lock().unwrap().push(format!("{} link-composing: {range:?} {:?}", if range == Some((6, 6)) { "OK  " } else { "FAIL" }, self.buffer));
+                    self.picker = None;
+                }
+                _ => {}
+            }
+            return;
+        }
+        if idx > cases.len() {
+            if idx == cases.len() + 1 && at == 0 {
+                if let Ok(p) = std::env::var("MDEDIT_REPORT") {
+                    let _ = std::fs::write(p, OUT.lock().unwrap().join("\n") + "\n");
+                }
+            }
+            return;
+        }
+        let (name, steps, want) = &cases[idx];
+        if at == 0 {
+            self.buffer = "start".into();
+            self.set_cursor = Some(5);
+        } else if at >= 4 && at % 2 == 0 {
+            if let Some(events) = steps.get(((at - 4) / 2) as usize) {
+                raw.events.extend(events.iter().cloned());
+            }
+        } else if at == SPAN - 1 {
+            let ok = self.buffer == *want;
+            OUT.lock().unwrap().push(format!("{} {name}: {:?}", if ok { "OK  " } else { "FAIL" }, self.buffer));
+        }
+    }
+
     pub(crate) fn selftest(&mut self, ctx: &egui::Context) {
         let Ok(shot) = std::env::var("MDEDIT_SHOT") else { return };
         let frame = FRAME.fetch_add(1, Ordering::Relaxed);
@@ -550,7 +622,7 @@ impl Viewer {
         if frame == 5 {
             let state = std::env::var("MDEDIT_STATE").unwrap_or_default();
             match state.as_str() {
-                "edit" => self.start_edit(),
+                "edit" | "breakkeys" => self.start_edit(),
                 "type" => {
                     self.start_edit();
                     self.buffer.push_str("\n새로 쓴 문장입니다. [서귀포](seogwipo.md)\n\n> 미정: 추가 확인\n");

@@ -280,6 +280,12 @@ struct Viewer {
     conflict: bool,
     cursor: Option<(usize, usize)>,
     set_cursor: Option<usize>,
+    /// Ctrl+Enter를 받았고 아직 줄바꿈을 넣지 않음 (편집 영역이 이번 입력을 반영한 뒤에 넣는다)
+    pending_break: bool,
+    /// 한글처럼 조합해서 쓰는 글자가 아직 확정되지 않음
+    composing: bool,
+    /// Ctrl+K를 받았고 아직 링크 고르기를 열지 않음 (줄바꿈과 같은 이유로 입력을 반영한 뒤에 연다)
+    pending_link: bool,
     focus_editor: bool,
     edit_after_nav: Option<String>,
 
@@ -373,6 +379,9 @@ impl Viewer {
             conflict: false,
             cursor: None,
             set_cursor: None,
+            pending_break: false,
+            composing: false,
+            pending_link: false,
             focus_editor: false,
             edit_after_nav: None,
             confirm: None,
@@ -944,6 +953,20 @@ impl Viewer {
                 i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>(),
             )
         });
+        ctx.input(|i| {
+            for e in &i.events {
+                match e {
+                    egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => self.composing = !text.is_empty(),
+                    egui::Event::Ime(egui::ImeEvent::Commit(_)) => self.composing = false,
+                    _ => {}
+                }
+            }
+        });
+        if !self.editing {
+            self.composing = false;
+            self.pending_break = false;
+            self.pending_link = false;
+        }
         if save && self.editing {
             self.save(false);
         }
@@ -964,18 +987,10 @@ impl Viewer {
             self.toggle_edit();
         }
         if hard_break && self.editing {
-            let (a, b) = self.cursor.unwrap_or_else(|| {
-                let n = self.buffer.chars().count();
-                (n, n)
-            });
-            self.set_cursor = Some(doc::insert_hard_break(&mut self.buffer, a, b));
+            self.pending_break = true;
         }
         if link && self.editing {
-            let (a, b) = self.cursor.unwrap_or_else(|| {
-                let n = self.buffer.chars().count();
-                (n, n)
-            });
-            self.open_picker((a.min(b), a.max(b)), true);
+            self.pending_link = true;
         }
         if new {
             let folder = doc::dir_of(self.current.as_deref().unwrap_or("")).to_string();
@@ -1701,6 +1716,25 @@ impl Viewer {
             if let Some(r) = out.cursor_range {
                 self.cursor = Some((r.primary.index.into(), r.secondary.index.into()));
             }
+            // Ctrl+Enter 줄바꿈은 편집 영역이 이번 입력을 반영한 뒤의 커서에 넣는다.
+            // 한글을 조합하는 중에 누르면 글자 확정과 키가 함께 들어와, 키를 받은 자리에서 넣으면 마지막 글자 앞에 들어간다.
+            if self.pending_break && !self.composing {
+                self.pending_break = false;
+                let (a, b) = self.cursor.unwrap_or_else(|| {
+                    let n = self.buffer.chars().count();
+                    (n, n)
+                });
+                self.set_cursor = Some(doc::insert_hard_break(&mut self.buffer, a, b));
+                ui.ctx().request_repaint();
+            }
+            if self.pending_link && !self.composing {
+                self.pending_link = false;
+                let (a, b) = self.cursor.unwrap_or_else(|| {
+                    let n = self.buffer.chars().count();
+                    (n, n)
+                });
+                self.open_picker((a.min(b), a.max(b)), true);
+            }
             if out.response.response.changed() {
                 if let Some((p, s)) = self.cursor {
                     if p == s {
@@ -2381,6 +2415,11 @@ impl eframe::App for Viewer {
         #[cfg(debug_assertions)]
         self.selftest(ctx);
         ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    #[cfg(debug_assertions)]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.selftest_input(raw_input);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
