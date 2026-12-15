@@ -11,6 +11,7 @@ It runs as a single `mdedit.exe` in its own window. It does not use a browser or
 
 - **View and edit.** Documents open rendered. `Ctrl+E` switches to the source with a live preview beside it, and the divider between them can be dragged.
 - **Links between documents.** Click a link to follow it and use `Alt+←` / `Alt+→` to go back and forward. `Ctrl+K`, or typing `[[`, opens a search by file name or title and inserts a relative link.
+- **Find and replace.** `Ctrl+F` finds in the current document, highlights every match, and `Enter` / `Shift+Enter` step through them. `Ctrl+H` opens the replace row (from view mode it switches to edit mode). Set the scope to `Whole folder`, or press `Ctrl+Shift+F`, to search every document in the open folder; matches are listed per document in a results panel at the bottom, and clicking one opens that document at the match. Replace only applies to the open document.
 - **Documents that do not exist yet.** Links to missing documents are listed at the top of the page. Clicking such a link offers to create the document in that place.
 - **Images.** Local and web images (png, jpg, gif, webp, bmp, svg) are shown in the page. An svg is drawn as a still picture and stays sharp at any size. Drop image files onto the window or use `File → Insert image`. For an image outside the project folder the editor asks whether to copy it in or link to the original path, and it can remember the answer.
 - **Image size.** Drag the handles on an image in the edit preview. The size is written into the source as `![alt|300](path)` (keep ratio) or `![alt|300x150](path)`.
@@ -69,6 +70,9 @@ Start at `wiki/index.md`, then open `wiki/reference/formatting.md` and press `Ct
 | `Ctrl+S` | Save |
 | `Ctrl+K` or `[[` | Insert a link to another document |
 | `Ctrl+Enter` | Line break that also shows in the preview (ends the line with `\`) |
+| `Ctrl+F` | Find (`Enter` / `F3` next, `Shift+Enter` / `Shift+F3` previous, `Esc` to close) |
+| `Ctrl+H` | Replace (`Tab` moves between the two fields, `Enter` in the replace field replaces one) |
+| `Ctrl+Shift+F` | Find in the whole folder (`↑` `↓` to move in the results, `Enter` to open, `Esc` to close) |
 | `Ctrl+N` | New document |
 | `Ctrl+O` | Open file |
 | `Alt+←` / `Alt+→` | Back / forward |

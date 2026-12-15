@@ -5,6 +5,7 @@
 //!   MDEDIT_STATE=view|edit|type|picker|newdoc|missing|import|confirm|conflict|imgdialog|settings|...
 //!   MDEDIT_WAIT_MS=<찍기 전에 기다릴 시간> (웹 이미지처럼 늦게 뜨는 것용)
 //! 키 입력 점검(breakkeys)은 실제 입력과 같은 순서로 이벤트를 넣는다. MDEDIT_WAIT_MS=6000 정도로 끝까지 돌 시간을 준다.
+//! 찾기 점검(findflows)과 찾기 화면(find-view, find-edit, find-none, find-folder)도 있다.
 //! 동작 점검(flows, imgflows)은 MDEDIT_REPORT=<결과 파일>에 적는다. 예시 프로젝트(examples/ko)의 복사본에서만 돌릴 것.
 use crate::{Action, DeleteForm, ImageForm, ImportForm, OutsideImage, TreeCmd, Viewer};
 use eframe::egui;
@@ -538,11 +539,264 @@ impl Viewer {
         }
     }
 
+    /// 찾기·바꾸기와 폴더 전체 찾기를 돌려 본다.
+    fn run_find_flows(&mut self) {
+        let mut out = Vec::new();
+        let mut check = |name: &str, ok: bool, detail: String| out.push(format!("{} {name}: {detail}", if ok { "OK  " } else { "FAIL" }));
+        let cur = self.current.clone().unwrap_or_default();
+        let word = "한라산";
+
+        // 1) 보기 모드: 화면에 보이는 글에서 찾고 첫 곳을 가리킨다
+        self.open_find(false);
+        self.find.query = word.into();
+        self.find_sync();
+        let seen = self.find.shown.len();
+        check("view-find", seen > 0 && self.find.active == Some(0), format!("{seen} {:?}", self.find.active));
+        // 다음·이전은 끝에서 돌아온다
+        self.find_step(-1);
+        check("view-prev-wraps", self.find.active == Some(seen - 1), format!("{:?}", self.find.active));
+        self.find_step(1);
+        check("view-next-wraps", self.find.active == Some(0), format!("{:?}", self.find.active));
+        self.find.query = "없는 낱말 zzz".into();
+        self.find_sync();
+        check("view-none", self.find.shown.is_empty() && self.find.active.is_none(), String::new());
+
+        // 2) 편집 모드: 원문에서 찾는다. 대소문자 구분은 옵션이다
+        self.start_edit();
+        self.buffer = "Alpha beta\nalpha Beta 한라산\n한라산 ALPHA\n".into();
+        self.cursor = Some((0, 0));
+        self.find.query = "alpha".into();
+        self.find_sync();
+        check("edit-find", self.find.matches == [(0, 5), (11, 16), (30, 35)] && self.find.active == Some(0), format!("{:?}", self.find.matches));
+        self.find.case = true;
+        self.find_sync();
+        check("edit-case", self.find.matches == [(11, 16)], format!("{:?}", self.find.matches));
+        // 옵션을 바꿔 다시 찾아도 가리키던 곳을 그대로 가리킨다
+        self.find.case = false;
+        self.find_sync();
+        check("edit-keeps-place", self.find.active == Some(1), format!("{:?}", self.find.active));
+        self.find_step(1);
+        check("edit-next", self.find.active == Some(2) && self.find.select == Some((30, 35)), format!("{:?} {:?}", self.find.active, self.find.select));
+        self.find_step(1);
+        check("edit-wraps", self.find.active == Some(0), format!("{:?}", self.find.active));
+        self.find_step(1);
+
+        // 3) 바꾸기: 가리키는 곳 하나만 바꾸고 다음 곳으로 간다
+        self.find.with = "가".into();
+        self.find_replace_one();
+        self.find_sync();
+        check(
+            "replace-one",
+            self.buffer == "Alpha beta\n가 Beta 한라산\n한라산 ALPHA\n" && self.find.matches.len() == 2 && self.find.active == Some(1),
+            format!("{:?} {:?}", self.buffer, self.find.active),
+        );
+        // 모두 바꾸기
+        self.find.query = word.into();
+        self.find.with = "산".into();
+        self.find_sync();
+        self.find_replace_all();
+        self.find_sync();
+        check("replace-all", self.buffer == "Alpha beta\n가 Beta 산\n산 ALPHA\n" && self.find.matches.is_empty(), format!("{:?}", self.buffer));
+        // 보기 모드에서 바꾸기를 열면 편집 모드로 넘어간다
+        self.buffer = self.source.clone();
+        self.perform(Action::ExitEdit);
+        self.open_find(true);
+        check("replace-enters-edit", self.editing && self.find.replace, String::new());
+        self.perform(Action::ExitEdit);
+
+        // 4) 폴더 전체: 문서마다 직접 센 개수와 같아야 한다
+        let mut want = 0;
+        let mut docs = 0;
+        for f in &self.files {
+            let n = std::fs::read_to_string(self.root.join(f)).unwrap_or_default().matches(word).count();
+            want += n;
+            docs += usize::from(n > 0);
+        }
+        self.find.query = word.into();
+        self.find.folder = true;
+        self.find_in_folder();
+        let got_docs = self.find.rows.iter().filter(|r| matches!(r, crate::HitRow::File(..))).count();
+        check("folder-find", self.find.hits_open && self.find.hits.len() == want && got_docs == docs && want > 0, format!("{} / {want}, 문서 {got_docs} / {docs}", self.find.hits.len()));
+        // 결과를 열면 그 문서로 가고 찾은 줄을 가리킨다
+        let last = self.find.hits.len() - 1;
+        let hit = self.find.hits[last].clone();
+        self.open_hit(last);
+        self.find_sync();
+        let at = self.find.active.and_then(|a| self.find.shown.get(a)).map(|m| m.2);
+        check(
+            "folder-open",
+            self.current.as_deref() == Some(hit.path.as_str()) && hit.path != cur && at.is_some_and(|l| l >= hit.line),
+            format!("{:?} 줄 {:?} / {}", self.current, at, hit.line),
+        );
+        // 편집 모드에서는 찾은 글자 위치를 그대로 가리킨다
+        self.start_edit();
+        self.open_hit(last);
+        self.find_sync();
+        let at = self.find.active.and_then(|a| self.find.matches.get(a)).map(|m| m.0);
+        check("folder-open-edit", at == Some(hit.offset), format!("{at:?} / {}", hit.offset));
+        self.perform(Action::ExitEdit);
+        // 찾기 줄을 닫으면 강조가 사라지고 결과 칸은 남는다
+        self.close_find();
+        self.find_sync();
+        check("close", !self.find.open && self.find.shown.is_empty() && self.find.hits_open, String::new());
+        self.find.query = "없는 낱말 zzz".into();
+        self.find_in_folder();
+        check("folder-none", self.find.hits.is_empty() && self.find.hits_open, String::new());
+
+        if let Ok(p) = std::env::var("MDEDIT_REPORT") {
+            let _ = std::fs::write(p, out.join("\n") + "\n");
+        }
+    }
+
+    /// 찾기·바꾸기를 실제 키 입력과 같은 이벤트로 돌려 본다 (MDEDIT_STATE=findkeys).
+    /// 한 단계에 키 하나씩 넣고, 다음 단계에서 그 결과를 본다.
+    fn find_key_script(&mut self, raw: &mut egui::RawInput) {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        static OUT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        let frame = FRAME.load(Ordering::Relaxed);
+        if frame < 8 {
+            return;
+        }
+        raw.focused = true;
+        if (frame - 8) % 4 != 0 {
+            return;
+        }
+        let key = |key, modifiers| Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let text = |t: &str| Event::Text(t.into());
+        let pre = |t: &str| Event::Ime(ImeEvent::Preedit { text: t.into(), active_range_chars: None });
+        let commit = |t: &str| Event::Ime(ImeEvent::Commit(t.into()));
+        let check = |name: &str, ok: bool, detail: String| OUT.lock().unwrap().push(format!("{} {name}: {detail}", if ok { "OK  " } else { "FAIL" }));
+        let active = self.find.active.map_or(99, |a| a as u32);
+        match (frame - 8) / 4 {
+            0 => {
+                self.buffer = "alpha beta\nAlpha 한글 한글\nalpha\n".into();
+                self.set_cursor = Some(0);
+            }
+            // 편집 모드: Ctrl+H → 검색어 → Tab → 바꿀 내용 → Enter 두 번
+            1 => raw.events.push(key(Key::H, ctrl)),
+            2 => {
+                check("ctrl-h-opens", self.find.open && self.find.replace, String::new());
+                raw.events.push(text("alpha"));
+            }
+            3 => {
+                check("typed-query", self.find.query == "alpha" && self.find.matches.len() == 3 && self.find.active == Some(0), format!("{:?} {:?}", self.find.query, self.find.matches));
+                raw.events.push(key(Key::Tab, Modifiers::NONE));
+            }
+            4 => raw.events.push(text("zz")),
+            5 => {
+                check("tab-to-replace", self.find.with == "zz" && self.find.query == "alpha", format!("{:?} {:?}", self.find.query, self.find.with));
+                raw.events.push(key(Key::Enter, Modifiers::NONE));
+            }
+            6 => raw.events.push(key(Key::Enter, Modifiers::NONE)),
+            7 => {
+                check("enter-replaces", self.buffer == "zz beta\nzz 한글 한글\nalpha\n" && self.find.matches.len() == 1, format!("{:?}", self.buffer));
+                raw.events.push(key(Key::Escape, Modifiers::NONE));
+            }
+            // Ctrl+F로 다시 열면 지난 검색어가 선택돼 있어 바로 덮어쓴다. 한글은 조합해서 넣는다.
+            8 => {
+                check("esc-closes", !self.find.open, String::new());
+                raw.events.push(key(Key::F, ctrl));
+            }
+            9 => raw.events.push(pre("한")),
+            10 => raw.events.extend([commit("한"), pre("글")]),
+            11 => raw.events.extend([commit("글"), key(Key::Enter, Modifiers::NONE)]),
+            12 => {
+                check("hangul-query", self.find.query == "한글" && self.find.matches.len() == 2, format!("{:?} {:?}", self.find.query, self.find.matches));
+                LAST.store(active, Ordering::Relaxed);
+                raw.events.push(key(Key::F3, Modifiers::NONE));
+            }
+            13 => {
+                let before = LAST.swap(active, Ordering::Relaxed);
+                check("f3-next", active < 2 && active != before, format!("{before} -> {active}"));
+                raw.events.push(key(Key::F3, Modifiers::SHIFT));
+            }
+            14 => {
+                let before = LAST.load(Ordering::Relaxed);
+                check("shift-f3-prev", active < 2 && active != before, format!("{before} -> {active}"));
+                raw.events.push(key(Key::H, ctrl));
+            }
+            // `바꾸기` 버튼을 마우스로 누른다. 글이 바뀐 바로 그 프레임에도 미리보기가 그려져야 한다.
+            15 => {
+                if let Some(r) = self.find.replace_rect {
+                    let pos = r.center();
+                    raw.events.extend([Event::PointerMoved(pos), Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+                }
+            }
+            16 => {
+                if let Some(r) = self.find.replace_rect {
+                    raw.events.push(Event::PointerButton { pos: r.center(), button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+                }
+            }
+            17 => {
+                check("button-replaces", self.buffer.matches("한글").count() == 1 && self.buffer.matches("zz").count() == 3, format!("{:?}", self.buffer));
+                raw.events.push(key(Key::Escape, Modifiers::NONE));
+            }
+            // 찾기 칸에서 한글을 조합하던 중에 Tab: 글자는 찾기 칸에 확정되고 바꾸기 칸은 그대로여야 한다
+            18 => raw.events.push(key(Key::H, ctrl)),
+            19 => raw.events.push(pre("글")),
+            20 => raw.events.extend([commit("글"), key(Key::Tab, Modifiers::NONE)]),
+            21 => raw.events.push(text("q")),
+            22 => {
+                check("tab-while-composing", self.find.query == "글" && self.find.with.replace('q', "") == "zz" && self.find.with.contains('q'), format!("{:?} {:?}", self.find.query, self.find.with));
+                raw.events.push(key(Key::Escape, Modifiers::NONE));
+            }
+            // 보기 모드: Ctrl+Shift+F → 검색어 → Enter → 아래 방향키로 결과 칸 → Enter로 열기 → Esc 두 번
+            23 => {
+                self.buffer = self.source.clone();
+                self.perform(Action::ExitEdit);
+                raw.events.push(key(Key::F, Modifiers { shift: true, ..ctrl }));
+            }
+            24 => {
+                check("ctrl-shift-f", self.find.open && self.find.folder && !self.editing, String::new());
+                raw.events.push(text("한라산"));
+            }
+            25 => raw.events.push(key(Key::Enter, Modifiers::NONE)),
+            26 => {
+                check("folder-enter", self.find.hits_open && self.find.hits_query == "한라산" && self.find.hits.len() > 2, format!("{:?} {}", self.find.query, self.find.hits.len()));
+                raw.events.push(key(Key::ArrowDown, Modifiers::NONE));
+            }
+            27 => {
+                check("down-to-results", self.find.hits_focus && self.find.hits_sel == 0, String::new());
+                raw.events.push(key(Key::ArrowDown, Modifiers::NONE));
+            }
+            28 => {
+                check("down-moves", self.find.hits_sel == 1, format!("{}", self.find.hits_sel));
+                raw.events.push(key(Key::Enter, Modifiers::NONE));
+            }
+            29 => {
+                let want = self.find.hits.get(1).map(|h| h.path.clone());
+                check("enter-opens-hit", want.is_some() && self.current == want, format!("{:?}", self.current));
+                raw.events.push(key(Key::Escape, Modifiers::NONE));
+            }
+            30 => {
+                check("esc-closes-results", !self.find.hits_open && self.find.open, String::new());
+                raw.events.push(key(Key::Escape, Modifiers::NONE));
+            }
+            31 => {
+                check("esc-closes-find", !self.find.open, String::new());
+                if let Ok(p) = std::env::var("MDEDIT_REPORT") {
+                    let _ = std::fs::write(p, OUT.lock().unwrap().join("\n") + "\n");
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Ctrl+Enter 줄바꿈을 실제 키 입력과 같은 이벤트 순서로 점검한다 (MDEDIT_STATE=breakkeys).
     /// 한글은 조합 중인 글자(Preedit)가 다음 키를 누르는 순간 확정(Commit)되고, 그 키가 같은 프레임에 뒤따라 들어온다.
     pub(crate) fn selftest_input(&mut self, raw: &mut egui::RawInput) {
-        if std::env::var("MDEDIT_SHOT").is_err() || std::env::var("MDEDIT_STATE").as_deref() != Ok("breakkeys") {
+        if std::env::var("MDEDIT_SHOT").is_err() {
             return;
+        }
+        match std::env::var("MDEDIT_STATE").as_deref() {
+            Ok("breakkeys") => {}
+            Ok("findkeys") => {
+                self.find_key_script(raw);
+                return;
+            }
+            _ => return,
         }
         use egui::{Event, ImeEvent, Key, Modifiers};
         let pre = |t: &str| Event::Ime(ImeEvent::Preedit { text: t.into(), active_range_chars: None });
@@ -622,7 +876,7 @@ impl Viewer {
         if frame == 5 {
             let state = std::env::var("MDEDIT_STATE").unwrap_or_default();
             match state.as_str() {
-                "edit" | "breakkeys" => self.start_edit(),
+                "edit" | "breakkeys" | "findkeys" => self.start_edit(),
                 "type" => {
                     self.start_edit();
                     self.buffer.push_str("\n새로 쓴 문장입니다. [서귀포](seogwipo.md)\n\n> 미정: 추가 확인\n");
@@ -669,6 +923,29 @@ impl Viewer {
                 "treeflows" => self.run_tree_flows(),
                 "keyflows" => self.run_key_flows(),
                 "closeflows" => self.run_close_flows(),
+                "findflows" => self.run_find_flows(),
+                "find-view" => {
+                    self.open_find(false);
+                    self.find.query = "한라산".into();
+                }
+                "find-edit" => {
+                    self.start_edit();
+                    self.open_find(true);
+                    self.find.query = "한라산".into();
+                    self.find.with = "Hallasan".into();
+                }
+                "find-none" => {
+                    self.open_find(false);
+                    self.find.query = "없는 낱말".into();
+                }
+                "find-folder" => {
+                    self.open_find(false);
+                    self.find.query = "한라산".into();
+                    self.find.folder = true;
+                    self.find_in_folder();
+                    self.open_hit(3);
+                    self.find.hits_focus = true;
+                }
                 "welcome" => self.close_folder(),
                 // 닫고 끝내면 다음 실행은 빈 화면으로 시작한다
                 "close-exit" => {

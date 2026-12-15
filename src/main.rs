@@ -27,13 +27,14 @@
 #[macro_use]
 mod lang;
 mod doc;
+mod find;
 #[cfg(debug_assertions)]
 mod selftest;
 
 use doc::{Link, Segment};
 use lang::tr;
 use eframe::egui;
-use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use egui_commonmark::{CommonMarkCache, CommonMarkViewer, SearchOptions};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -49,6 +50,10 @@ fn missing_label() -> &'static str {
     tr("아직 없는 문서 (삭제됐거나 아직 작성되지 않음)", "Not created yet (deleted or not written)")
 }
 const EDITOR_ID: &str = "mdedit-editor";
+const FIND_ID: &str = "mdedit-find";
+const REPLACE_ID: &str = "mdedit-replace";
+/// 폴더 전체 찾기에서 보여 줄 결과 수의 한도
+const MAX_HITS: usize = 2000;
 /// 편집·미리보기 영역 각각의 최소 폭
 const MIN_PANE: f32 = 240.0;
 /// 두 영역 사이 경계선(끌 수 있는 부분)의 폭
@@ -233,6 +238,70 @@ struct ImageForm {
     error: Option<String>,
 }
 
+/// 폴더 전체 찾기 결과 칸의 한 줄
+enum HitRow {
+    /// 문서 이름 줄 (경로, 그 문서에서 찾은 개수)
+    File(String, usize),
+    /// 찾은 곳 (`Find::hits`의 번호)
+    Hit(usize),
+}
+
+/// 찾기·바꾸기 줄과 폴더 전체 찾기 결과
+#[derive(Default)]
+struct Find {
+    open: bool,
+    /// 바꾸기 줄도 보여 줄지 (편집 모드에서만 보인다)
+    replace: bool,
+    query: String,
+    with: String,
+    /// 대소문자 구분
+    case: bool,
+    /// 찾는 범위가 폴더 전체인지
+    folder: bool,
+    /// 찾기 입력 칸에 한 번 포커스를 줄지
+    focus: bool,
+    /// 찾기 입력 칸이 포커스를 받으면 검색어를 통째로 선택할지
+    select_query: bool,
+    /// 입력 칸들을 그린 뒤에 포커스를 옮길 칸 (Tab). 조합 중이던 한글이 먼저 원래 칸에 확정되게 한다.
+    focus_next: Option<egui::Id>,
+    /// `바꾸기` 버튼의 자리
+    replace_rect: Option<egui::Rect>,
+    /// 편집 모드: 편집 내용에서 찾은 곳 (글자 구간)
+    matches: Vec<(usize, usize)>,
+    /// 보기 모드: 미리보기에서 찾은 곳 (조각 번호, 조각 안 순번, 원문 줄)
+    shown: Vec<(usize, usize, usize)>,
+    /// 지금 가리키는 곳 (`matches` 또는 `shown`의 번호)
+    active: Option<usize>,
+    /// 찾은 곳 목록을 만든 때의 상태. 달라지면 다시 찾는다.
+    stamp: u64,
+    /// 검색어·옵션·문서가 같은지 (같으면 화면을 옮기지 않는다)
+    query_stamp: u64,
+    /// 다시 찾을 때 이 글자 위치부터 이어 간다 (바꾼 직후, 찾기를 연 직후)
+    anchor: Option<usize>,
+    /// 편집 영역에서 선택해 둘 구간
+    select: Option<(usize, usize)>,
+    /// 편집 영역을 지금 가리키는 곳으로 한 번 옮길지
+    reveal: bool,
+
+    /// 폴더 전체에서 찾은 곳
+    hits: Vec<find::Hit>,
+    rows: Vec<HitRow>,
+    /// 결과를 만든 검색어와 옵션
+    hits_query: String,
+    hits_case: bool,
+    /// 한도를 넘어 잘라 냈는지
+    hits_cut: bool,
+    hits_open: bool,
+    /// 결과 칸에서 선택한 곳 (`hits`의 번호)
+    hits_sel: usize,
+    /// 방향키가 결과 칸으로 가는 상태인지
+    hits_focus: bool,
+    hits_scroll: bool,
+    hits_rect: Option<egui::Rect>,
+    /// 결과를 눌러 연 문서에서 가리킬 곳 (경로, 글자 위치, 줄)
+    jump: Option<(String, usize, usize)>,
+}
+
 struct Viewer {
     root: PathBuf,
     /// 열어 둔 폴더가 없다 (빈 화면)
@@ -292,6 +361,7 @@ struct Viewer {
     pending_link: bool,
     focus_editor: bool,
     edit_after_nav: Option<String>,
+    find: Find,
 
     confirm: Option<Action>,
     picker: Option<Picker>,
@@ -388,6 +458,7 @@ impl Viewer {
             composing: false,
             pending_link: false,
             focus_editor: false,
+            find: Find::default(),
             edit_after_nav: None,
             confirm: None,
             picker: None,
@@ -455,6 +526,7 @@ impl Viewer {
 
     /// 열어 둔 폴더를 닫고 빈 화면으로 돌아간다. 펼쳐 둔 폴더는 같은 폴더를 다시 열 때를 위해 남겨 둔다.
     fn close_folder(&mut self) {
+        self.find = Find::default();
         self.closed = true;
         self.editing = false;
         self.conflict = false;
@@ -565,6 +637,7 @@ impl Viewer {
         self.conflict = false;
         self.load_current();
         self.cache = CommonMarkCache::default();
+        self.find.stamp = 0;
         self.reveal_current = true;
         self.scroll_to_top = true;
         self.notice = None;
@@ -948,6 +1021,15 @@ impl Viewer {
                 i.consume_shortcut(&shortcut(egui::Key::O)),
             )
         });
+        let (find_folder, find, replace, find_prev, find_next) = ctx.input_mut(|i| {
+            (
+                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::F)),
+                i.consume_shortcut(&shortcut(egui::Key::F)),
+                i.consume_shortcut(&shortcut(egui::Key::H)),
+                i.consume_key(egui::Modifiers::SHIFT, egui::Key::F3),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::F3),
+            )
+        });
         let (rename, back, fwd, dropped) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::F2),
@@ -997,12 +1079,16 @@ impl Viewer {
         if link && self.editing {
             self.pending_link = true;
         }
+        if find || find_folder {
+            self.find.folder = find_folder;
+        }
+        self.find_keys(ctx, find || find_folder, replace, find_prev, find_next);
         if new {
             let folder = doc::dir_of(self.current.as_deref().unwrap_or("")).to_string();
             self.open_new_doc(&folder, "", None);
         }
         // 목록을 누른 뒤에는 방향키가 목록으로 간다 (글자를 입력하는 중에는 아니다)
-        let tree_keys = self.tree_focus && !ctx.text_edit_focused();
+        let tree_keys = self.tree_focus && !ctx.text_edit_focused() && !(self.find.hits_open && self.find.hits_focus);
         if tree_keys {
             use doc::TreeKey;
             let moves = [
@@ -1058,6 +1144,523 @@ impl Viewer {
             self.insert_images(images);
         } else if let Some(p) = dropped.into_iter().next() {
             self.request(Action::OpenTarget(p));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 찾기·바꾸기
+
+    /// 찾기 줄을 연다. `replace`면 바꾸기 줄도 열고, 보기 모드였으면 편집 모드로 넘어간다.
+    fn open_find(&mut self, replace: bool) {
+        if replace {
+            if !self.editing {
+                self.start_edit();
+                self.focus_editor = false;
+            }
+            self.find.replace = self.editing;
+        }
+        if self.editing {
+            if let Some((p, s)) = self.cursor {
+                let (a, b) = (p.min(s), p.max(s));
+                // 선택해 둔 글이 한 줄이면 검색어로 쓴다
+                let picked = doc::char_slice(&self.buffer, a, b);
+                if b > a && b - a <= 200 && !picked.contains('\n') {
+                    self.find.query = picked.to_string();
+                }
+                self.find.anchor = Some(a);
+            }
+        }
+        self.find.open = true;
+        self.find.focus = true;
+        self.find.stamp = 0;
+    }
+
+    /// 찾기 줄을 닫는다. 폴더 전체 결과 칸은 따로 닫을 때까지 남는다.
+    fn close_find(&mut self) {
+        if self.editing {
+            self.find.select = self.find.active.and_then(|a| self.find.matches.get(a)).copied();
+            self.focus_editor = true;
+        }
+        self.find.open = false;
+        self.find.stamp = 0;
+    }
+
+    fn find_count(&self) -> usize {
+        if self.editing { self.find.matches.len() } else { self.find.shown.len() }
+    }
+
+    fn find_keys(&mut self, ctx: &egui::Context, find: bool, replace: bool, prev: bool, next: bool) {
+        if find {
+            self.open_find(false);
+        }
+        if replace {
+            self.open_find(true);
+        }
+        // 결과 칸 밖을 누르면 방향키가 결과 칸으로 가지 않는다
+        let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| self.find.hits_rect.is_none_or(|r| !r.contains(p))));
+        if outside {
+            self.find.hits_focus = false;
+        }
+        let focused = ctx.memory(|m| m.focused());
+        let in_find = self.find.open && focused == Some(egui::Id::unique(FIND_ID));
+        let in_with = self.find.open && focused == Some(egui::Id::unique(REPLACE_ID));
+        let list = self.find.hits_open && self.find.hits_focus && !ctx.text_edit_focused();
+        if !self.find.open && !list {
+            return;
+        }
+        if prev {
+            self.find_step(-1);
+        }
+        if next {
+            self.find_step(1);
+        }
+        // 바꾸기 줄이 보이면 Tab으로 찾기 칸과 바꾸기 칸을 오간다
+        let both = self.find.replace && self.editing;
+        let (to_with, to_find) = ctx.input_mut(|i| {
+            (
+                both && in_find && i.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
+                both && in_with && (i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab) || i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)),
+            )
+        });
+        if to_with {
+            self.find.focus_next = Some(egui::Id::unique(REPLACE_ID));
+        }
+        if to_find {
+            self.find.focus_next = Some(egui::Id::unique(FIND_ID));
+        }
+        let (shift_enter, enter, down, up, esc) = ctx.input_mut(|i| {
+            (
+                (in_find || in_with) && i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter),
+                (in_find || in_with || list) && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                (list || (in_find && self.find.hits_open)) && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                list && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            )
+        });
+        if shift_enter {
+            self.find_step(-1);
+        }
+        if enter {
+            if in_with {
+                self.find_replace_one();
+            } else if list {
+                self.open_hit(self.find.hits_sel);
+            } else if self.find.folder {
+                self.find_in_folder();
+            } else {
+                self.find_step(1);
+            }
+        }
+        if down {
+            if list {
+                self.find.hits_sel = (self.find.hits_sel + 1).min(self.find.hits.len().saturating_sub(1));
+            } else {
+                // 찾기 입력 칸에서 아래 방향키를 누르면 결과 칸으로 내려간다
+                ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique(FIND_ID)));
+                self.find.hits_focus = true;
+                self.tree_focus = false;
+            }
+            self.find.hits_scroll = true;
+        }
+        if up {
+            self.find.hits_sel = self.find.hits_sel.saturating_sub(1);
+            self.find.hits_scroll = true;
+        }
+        if esc {
+            if list {
+                self.find.hits_open = false;
+                self.find.hits_focus = false;
+            } else {
+                self.close_find();
+            }
+        }
+    }
+
+    /// 찾은 곳 목록과 미리보기 강조를 지금 문서·검색어에 맞춘다.
+    fn find_sync(&mut self) {
+        let on = self.find.open && !self.find.query.is_empty() && !self.closed && self.current.is_some() && self.error.is_none();
+        if self.editing {
+            let buffer = std::mem::take(&mut self.buffer);
+            self.render_text(&buffer);
+            self.buffer = buffer;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (on, self.find.case, self.editing, &self.current).hash(&mut h);
+        if on {
+            self.find.query.hash(&mut h);
+        }
+        let query_stamp = h.finish();
+        self.rendered_hash.hash(&mut h);
+        let stamp = h.finish() | 1;
+        if stamp == self.find.stamp {
+            return;
+        }
+        let moved = query_stamp != self.find.query_stamp;
+        // 어디서부터 이어 갈지: 지금 가리키던 곳
+        let old_char = self.find.active.and_then(|a| self.find.matches.get(a)).map(|m| m.0);
+        let old_line = self.find.active.and_then(|a| self.find.shown.get(a)).map(|m| m.2);
+        self.find.stamp = stamp;
+        self.find.query_stamp = query_stamp;
+        self.find.matches.clear();
+        self.find.shown.clear();
+        self.find.active = None;
+
+        // 미리보기 강조. 화면에 보이는 글에서만 찾는다 (링크 주소 같은 것은 빼고).
+        let options = if self.find.case { SearchOptions::CASE_SENSITIVE } else { SearchOptions::empty() };
+        for (i, seg) in self.segments.iter().enumerate() {
+            let md = match seg {
+                Segment::Normal(md) | Segment::Pending(md) | Segment::Table(md, _) => md,
+                Segment::Image(_) => continue,
+            };
+            let id = segment_id(i);
+            let search = self.cache.search_cache_mut(&id);
+            search.search_query = if on { self.find.query.clone() } else { String::new() };
+            search.search_options = options;
+            self.cache.update_search_matches(&id, md);
+            // 어느 곳을 가리킬지는 아래에서 문서 전체를 놓고 정한다
+            let search = self.cache.search_cache_mut(&id);
+            search.active_match = None;
+            search.sync_active_search_range();
+            search.take_pending_scroll_to_active_match();
+            if on && !self.editing {
+                let line0 = self.body_line0 + self.seg_lines.get(i).copied().unwrap_or(0);
+                for (k, r) in search.search_ranges().iter().enumerate() {
+                    let before = md.get(..r.start).unwrap_or(md);
+                    self.find.shown.push((i, k, line0 + before.matches('\n').count()));
+                }
+            }
+        }
+        if !on {
+            self.find.anchor = None;
+            return;
+        }
+        if self.editing {
+            self.find.matches = find::find_all(&self.buffer, &self.find.query, self.find.case);
+        }
+        let jump = match self.find.jump.take() {
+            Some(j) if Some(&j.0) == self.current.as_ref() => Some(j),
+            other => {
+                self.find.jump = other;
+                None
+            }
+        };
+        let anchor = self.find.anchor.take();
+        let reveal = moved || jump.is_some() || anchor.is_some();
+        let pick = if self.editing {
+            let from = jump.map(|j| j.1).or(anchor).or(old_char).or(self.cursor.map(|(p, s)| p.min(s))).unwrap_or(0);
+            self.find.matches.iter().position(|m| m.0 >= from)
+        } else {
+            let from = jump.map(|j| j.2).or(old_line).unwrap_or(0);
+            self.find.shown.iter().position(|m| m.2 >= from)
+        };
+        if self.find_count() > 0 {
+            self.find_activate(pick.unwrap_or(0), reveal);
+        }
+    }
+
+    /// `idx`번째 찾은 곳을 가리킨다. `reveal`이면 그곳이 보이게 화면을 옮긴다.
+    fn find_activate(&mut self, idx: usize, reveal: bool) {
+        if self.editing {
+            if reveal {
+                self.find.select = self.find.matches.get(idx).copied();
+                self.find.reveal = true;
+            }
+        } else {
+            if let Some(&(seg, _, _)) = self.find.active.and_then(|a| self.find.shown.get(a)) {
+                let search = self.cache.search_cache_mut(&segment_id(seg));
+                search.active_match = None;
+                search.sync_active_search_range();
+            }
+            if let Some(&(seg, k, _)) = self.find.shown.get(idx) {
+                let search = self.cache.search_cache_mut(&segment_id(seg));
+                search.active_match = Some(k);
+                search.sync_active_search_range();
+                if reveal {
+                    search.scroll_to_active_search_match();
+                }
+            }
+        }
+        self.find.active = Some(idx);
+    }
+
+    /// 다음(`1`)이나 이전(`-1`) 찾은 곳으로 간다. 끝에서는 처음으로 돌아온다.
+    fn find_step(&mut self, delta: isize) {
+        let n = self.find_count() as isize;
+        if n == 0 {
+            return;
+        }
+        let next = match self.find.active {
+            Some(a) => (a as isize + delta).rem_euclid(n),
+            None if delta >= 0 => 0,
+            None => n - 1,
+        };
+        self.find_activate(next as usize, true);
+    }
+
+    /// 지금 가리키는 곳 하나를 바꾸고 다음 곳으로 간다.
+    fn find_replace_one(&mut self) {
+        if !self.editing {
+            return;
+        }
+        let Some(&(a, b)) = self.find.active.and_then(|i| self.find.matches.get(i)) else { return };
+        if doc::char_slice(&self.buffer, a, b) == self.find.with {
+            self.find_step(1);
+            return;
+        }
+        let with = self.find.with.clone();
+        let after = doc::replace_chars(&mut self.buffer, a, b, &with);
+        self.cursor = Some((after, after));
+        self.find.anchor = Some(after);
+    }
+
+    fn find_replace_all(&mut self) {
+        if !self.editing {
+            return;
+        }
+        let (text, n) = find::replace_all(&self.buffer, &self.find.query, &self.find.with, self.find.case);
+        if n > 0 {
+            self.buffer = text;
+            self.cursor = None;
+        }
+        self.notice = Some((trf!("{n}곳을 바꿨습니다", "Replaced {n} occurrence(s)"), false));
+    }
+
+    /// 연 폴더의 모든 문서에서 찾아 결과 칸에 보여 준다. 편집 중인 문서는 저장 전 내용에서 찾는다.
+    fn find_in_folder(&mut self) {
+        if self.find.query.is_empty() {
+            return;
+        }
+        let (query, case) = (self.find.query.clone(), self.find.case);
+        let mut hits = Vec::new();
+        let mut rows = Vec::new();
+        for f in &self.files {
+            let text = if self.editing && self.current.as_ref() == Some(f) {
+                self.buffer.clone()
+            } else {
+                match std::fs::read(self.root.join(f)) {
+                    Ok(bytes) => doc::normalize_newlines(&String::from_utf8_lossy(&bytes)).0,
+                    Err(_) => continue,
+                }
+            };
+            let found = find::hits_in(f, &text, &query, case);
+            if found.is_empty() {
+                continue;
+            }
+            rows.push(HitRow::File(f.clone(), found.len()));
+            rows.extend((hits.len()..hits.len() + found.len()).map(HitRow::Hit));
+            hits.extend(found);
+            if hits.len() >= MAX_HITS {
+                break;
+            }
+        }
+        let f = &mut self.find;
+        f.hits_cut = hits.len() >= MAX_HITS;
+        f.hits = hits;
+        f.rows = rows;
+        f.hits_query = query;
+        f.hits_case = case;
+        f.hits_open = true;
+        f.hits_sel = 0;
+        f.hits_scroll = true;
+    }
+
+    /// 결과 칸의 한 곳을 연다: 그 문서로 가서 찾은 자리를 가리킨다.
+    fn open_hit(&mut self, idx: usize) {
+        let Some(hit) = self.find.hits.get(idx).cloned() else { return };
+        self.find.hits_sel = idx;
+        self.find.query = self.find.hits_query.clone();
+        self.find.case = self.find.hits_case;
+        self.find.open = true;
+        self.find.jump = Some((hit.path.clone(), hit.offset, hit.line));
+        self.find.stamp = 0;
+        if self.current.as_deref() != Some(hit.path.as_str()) {
+            self.request(Action::Navigate(hit.path));
+        }
+    }
+
+    fn find_bar(&mut self, ui: &mut egui::Ui) {
+        let count = self.find_count();
+        let (mut step, mut run, mut close, mut one, mut all, mut toggle) = (0, false, false, false, false, false);
+        egui::Panel::top("find").show(ui, |ui| {
+            ui.add_space(2.0);
+            let height = ui.spacing().interact_size.y;
+            ui.horizontal(|ui| {
+                ui.add_sized([52.0, height], egui::Label::new(tr("찾기", "Find")).selectable(false));
+                let input = ui.add(
+                    egui::TextEdit::singleline(&mut self.find.query)
+                        .id(egui::Id::unique(FIND_ID))
+                        .desired_width(220.0)
+                        .lock_focus(true)
+                        .hint_text(tr("찾을 내용", "Text to find")),
+                );
+                if std::mem::take(&mut self.find.focus) {
+                    input.request_focus();
+                    self.find.select_query = true;
+                } else if self.find.select_query && input.has_focus() {
+                    // 열 때마다 지난 검색어를 통째로 선택해 둔다. 바로 치면 덮어쓴다.
+                    self.find.select_query = false;
+                    let mut st = egui::text_edit::TextEditState::load(ui.ctx(), input.id).unwrap_or_default();
+                    let end = egui::text::CCursor::new(self.find.query.chars().count());
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), end)));
+                    st.store(ui.ctx(), input.id);
+                }
+                if ui.button("↑").on_hover_text(tr("이전 (Shift+Enter, Shift+F3)", "Previous (Shift+Enter, Shift+F3)")).clicked() {
+                    step = -1;
+                }
+                if ui.button("↓").on_hover_text(tr("다음 (Enter, F3)", "Next (Enter, F3)")).clicked() {
+                    step = 1;
+                }
+                if !self.find.query.is_empty() && self.current.is_some() {
+                    if count > 0 {
+                        ui.label(format!("{}/{count}", self.find.active.map_or(0, |a| a + 1)));
+                    } else if !self.find.folder {
+                        ui.colored_label(egui::Color32::from_rgb(0xd0, 0x5a, 0x40), tr("찾는 내용이 없습니다", "No matches"));
+                    }
+                }
+                ui.checkbox(&mut self.find.case, tr("대소문자 구분", "Match case"));
+                ui.separator();
+                ui.label(egui::RichText::new(tr("범위", "Scope")).weak());
+                ui.selectable_value(&mut self.find.folder, false, tr("이 문서", "This document"));
+                ui.selectable_value(&mut self.find.folder, true, tr("폴더 전체", "Whole folder")).on_hover_text(tr("연 폴더의 모든 문서에서 찾기 (Ctrl+Shift+F)", "Find in every document of the open folder (Ctrl+Shift+F)"));
+                if self.find.folder && ui.button(tr("모두 찾기 (Enter)", "Find all (Enter)")).clicked() {
+                    run = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("×").on_hover_text(tr("찾기 닫기 (Esc)", "Close find (Esc)")).clicked() {
+                        close = true;
+                    }
+                    let hint = if self.editing { tr("바꾸기 줄 열기/닫기", "Show or hide the replace row") } else { tr("편집 모드로 넘어가 바꿉니다", "Switches to edit mode to replace") };
+                    let can = self.current.is_some() && self.error.is_none();
+                    let button = egui::Button::new(tr("바꾸기 (Ctrl+H)", "Replace (Ctrl+H)")).selected(self.find.replace && self.editing);
+                    if ui.add_enabled(can, button).on_hover_text(hint).clicked() {
+                        toggle = true;
+                    }
+                });
+            });
+            if self.find.replace && self.editing {
+                ui.horizontal(|ui| {
+                    ui.add_sized([52.0, height], egui::Label::new(tr("바꾸기", "Replace")).selectable(false));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.find.with)
+                            .id(egui::Id::unique(REPLACE_ID))
+                            .desired_width(220.0)
+                            .lock_focus(true)
+                            .hint_text(tr("바꿀 내용", "Replace with")),
+                    );
+                    let button = ui.add_enabled(count > 0, egui::Button::new(tr("바꾸기", "Replace"))).on_hover_text(tr("지금 가리키는 곳을 바꾸고 다음으로 (Enter)", "Replace this one and go to the next (Enter)"));
+                    self.find.replace_rect = Some(button.rect);
+                    if button.clicked() {
+                        one = true;
+                    }
+                    if ui.add_enabled(count > 0, egui::Button::new(tr("모두 바꾸기", "Replace all"))).clicked() {
+                        all = true;
+                    }
+                });
+            }
+            ui.add_space(2.0);
+        });
+        if let Some(id) = self.find.focus_next.take() {
+            ui.ctx().memory_mut(|m| m.request_focus(id));
+        }
+        if step != 0 {
+            self.find_step(step);
+        }
+        if run {
+            self.find_in_folder();
+        }
+        if one {
+            self.find_replace_one();
+        }
+        if all {
+            self.find_replace_all();
+        }
+        if toggle {
+            if self.editing {
+                self.find.replace = !self.find.replace;
+            } else {
+                self.open_find(true);
+            }
+        }
+        if close {
+            self.close_find();
+        }
+    }
+
+    /// 폴더 전체 찾기 결과 칸 (창 아래쪽)
+    fn find_results(&mut self, ui: &mut egui::Ui) {
+        let (mut open, mut close) = (None, false);
+        let dark = ui.visuals().dark_mode;
+        let panel = egui::Panel::bottom("find-results").resizable(true).default_size(200.0).min_size(90.0).show(ui, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.strong(tr("찾기 결과", "Find results"));
+                let docs = self.find.rows.iter().filter(|r| matches!(r, HitRow::File(..))).count();
+                let (q, n) = (&self.find.hits_query, self.find.hits.len());
+                let mut summary = trf!("\"{q}\" — 문서 {docs}개에서 {n}곳", "\"{q}\" — {n} match(es) in {docs} document(s)");
+                if self.find.hits_cut {
+                    summary += &trf!(" (처음 {}곳만 표시)", " (showing the first {})", MAX_HITS);
+                }
+                ui.label(egui::RichText::new(summary).weak());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("×").on_hover_text(tr("결과 닫기 (Esc)", "Close results (Esc)")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.separator();
+            if self.find.hits.is_empty() {
+                ui.label(egui::RichText::new(tr("찾는 내용이 없습니다", "No matches")).weak());
+                return;
+            }
+            let row_h = ui.spacing().interact_size.y;
+            let mut scroll = egui::ScrollArea::vertical().id_salt("find-results").auto_shrink([false, false]);
+            if std::mem::take(&mut self.find.hits_scroll) {
+                // 선택한 줄이 보이도록 옮긴다
+                let at = self.find.rows.iter().position(|r| matches!(r, HitRow::Hit(i) if *i == self.find.hits_sel)).unwrap_or(0);
+                let y = at as f32 * (row_h + ui.spacing().item_spacing.y);
+                scroll = scroll.vertical_scroll_offset((y - ui.available_height() / 2.0).max(0.0));
+            }
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let (plain, weak) = (ui.visuals().text_color(), ui.visuals().weak_text_color());
+            let mark = find_colors(dark).0;
+            scroll.show_rows(ui, row_h, self.find.rows.len(), |ui, range| {
+                for row in &self.find.rows[range] {
+                    match row {
+                        HitRow::File(path, n) => {
+                            ui.horizontal(|ui| {
+                                ui.set_height(row_h);
+                                ui.strong(path);
+                                ui.label(egui::RichText::new(format!("({n})")).weak());
+                            });
+                        }
+                        HitRow::Hit(i) => {
+                            let hit = &self.find.hits[*i];
+                            let (head, found, tail) = find::excerpt(hit, 40, 160);
+                            let mut job = egui::text::LayoutJob::default();
+                            job.append(&format!("{:>6}:  ", hit.line + 1), 0.0, egui::TextFormat::simple(font.clone(), weak));
+                            job.append(&head, 0.0, egui::TextFormat::simple(font.clone(), plain));
+                            job.append(&found, 0.0, egui::TextFormat { font_id: font.clone(), color: plain, background: mark, ..Default::default() });
+                            job.append(&tail, 0.0, egui::TextFormat::simple(font.clone(), plain));
+                            job.wrap.max_rows = 1;
+                            job.wrap.break_anywhere = true;
+                            let selected = *i == self.find.hits_sel;
+                            if ui.add(egui::Button::selectable(selected, job).min_size(egui::vec2(ui.available_width(), row_h))).clicked() {
+                                open = Some(*i);
+                            }
+                        }
+                    }
+                }
+            });
+        });
+        self.find.hits_rect = Some(panel.response.rect);
+        if let Some(i) = open {
+            self.find.hits_focus = true;
+            self.tree_focus = false;
+            self.open_hit(i);
+        }
+        if close {
+            self.find.hits_open = false;
+            self.find.hits_focus = false;
         }
     }
 
@@ -1549,6 +2152,14 @@ impl Viewer {
                     if self.editing && ui.add_enabled(self.is_dirty(), egui::Button::new(tr("저장 (Ctrl+S)", "Save (Ctrl+S)"))).clicked() {
                         self.save(false);
                     }
+                    // 찾기는 늘 보이는 자리에 둔다. 한 번 더 누르면 닫힌다.
+                    if ui.add(egui::Button::new(tr("찾기 (Ctrl+F)", "Find (Ctrl+F)")).selected(self.find.open)).clicked() {
+                        if self.find.open {
+                            self.close_find();
+                        } else {
+                            self.open_find(false);
+                        }
+                    }
                     if let Some((n, is_error)) = &self.notice {
                         if *is_error {
                             ui.colored_label(egui::Color32::from_rgb(0xd0, 0x5a, 0x40), n);
@@ -1707,6 +2318,13 @@ impl Viewer {
             }
             ctx.memory_mut(|m| m.request_focus(id));
         }
+        if let Some((a, b)) = self.find.select.take() {
+            // 찾은 곳을 선택해 둔다. 포커스는 건드리지 않는다 (찾기 입력 칸에 있을 수 있다).
+            let mut st = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))));
+            st.store(&ctx, id);
+            self.cursor = Some((b, a));
+        }
         if self.focus_editor {
             self.focus_editor = false;
             ctx.memory_mut(|m| m.request_focus(id));
@@ -1740,6 +2358,36 @@ impl Viewer {
                 });
                 self.open_picker((a.min(b), a.max(b)), true);
             }
+            // 찾은 곳을 글 위에 반투명하게 칠한다. 화면에 보이는 줄만 칠한다.
+            if self.find.open && !self.find.matches.is_empty() {
+                let (mark, current) = find_overlay_colors();
+                let origin = out.galley_pos.to_vec2();
+                let clip = ui.clip_rect();
+                let (left, right) = (out.galley_pos.x, out.response.response.rect.right());
+                let place = |c: usize| out.galley.pos_from_cursor(egui::text::CCursor::new(c)).translate(origin);
+                for (k, &(a, b)) in self.find.matches.iter().enumerate() {
+                    let (ra, rb) = (place(a), place(b));
+                    if rb.bottom() < clip.top() {
+                        continue;
+                    }
+                    if ra.top() > clip.bottom() {
+                        break;
+                    }
+                    let color = if Some(k) == self.find.active { current } else { mark };
+                    if (ra.top() - rb.top()).abs() < 1.0 {
+                        ui.painter().rect_filled(egui::Rect::from_min_max(ra.left_top(), rb.right_bottom()), 2.0, color);
+                    } else {
+                        // 줄이 넘어간 곳: 앞줄 끝까지와 뒷줄 처음부터
+                        ui.painter().rect_filled(egui::Rect::from_min_max(ra.left_top(), egui::pos2(right, ra.bottom())), 2.0, color);
+                        ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(left, rb.top()), rb.right_bottom()), 2.0, color);
+                    }
+                }
+                if std::mem::take(&mut self.find.reveal) {
+                    if let Some(&(a, _)) = self.find.active.and_then(|i| self.find.matches.get(i)) {
+                        ui.scroll_to_rect(place(a).expand2(egui::vec2(0.0, 60.0)), None);
+                    }
+                }
+            }
             if out.response.response.changed() {
                 if let Some((p, s)) = self.cursor {
                     if p == s {
@@ -1757,6 +2405,9 @@ impl Viewer {
             ui.label(egui::RichText::new(e).weak());
             return;
         }
+        // 강조 범위는 그리는 글과 반드시 같은 글에서 구한 것이어야 한다 (어긋나면 글자 중간을 가리킬 수 있다).
+        // 이번 프레임에 글이 바뀌었으면 그리기 직전에 다시 맞춘다.
+        self.find_sync();
         let dark = ui.visuals().dark_mode;
         if !self.frontmatter.is_empty() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -1797,7 +2448,7 @@ impl Viewer {
                 }
                 Segment::Normal(md) => {
                     ui.push_id(i, |ui| {
-                        CommonMarkViewer::new().default_implicit_uri_scheme(scheme.clone()).show(ui, &mut self.cache, md);
+                        md_viewer(&scheme, dark).show_with_id(segment_id(i), ui, &mut self.cache, md);
                     });
                 }
                 Segment::Table(md, indent) => {
@@ -1805,7 +2456,7 @@ impl Viewer {
                         ui.horizontal_top(|ui| {
                             ui.add_space(LIST_INDENT * (indent / 2).clamp(1, 4) as f32);
                             ui.vertical(|ui| {
-                                CommonMarkViewer::new().default_implicit_uri_scheme(scheme.clone()).show(ui, &mut self.cache, md);
+                                md_viewer(&scheme, dark).show_with_id(segment_id(i), ui, &mut self.cache, md);
                             });
                         });
                     });
@@ -1820,7 +2471,7 @@ impl Viewer {
                             .inner_margin(egui::Margin::symmetric(12, 8))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                CommonMarkViewer::new().default_implicit_uri_scheme(scheme.clone()).show(ui, &mut self.cache, md);
+                                md_viewer(&scheme, dark).show_with_id(segment_id(i), ui, &mut self.cache, md);
                             });
                     });
                     ui.add_space(4.0);
@@ -2429,6 +3080,7 @@ impl eframe::App for Viewer {
         self.handle_input(ctx);
         #[cfg(debug_assertions)]
         self.selftest(ctx);
+        self.find_sync();
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 
@@ -2445,6 +3097,12 @@ impl eframe::App for Viewer {
         } else {
             self.side_panel(ui);
             self.top_bar(ui);
+            if self.find.open {
+                self.find_bar(ui);
+            }
+            if self.find.hits_open {
+                self.find_results(ui);
+            }
             self.content(ui);
         }
         self.dialogs(&ctx);
@@ -2470,6 +3128,30 @@ impl eframe::App for Viewer {
 }
 
 /// 파일 목록·수정 시각·빈 폴더로 만든 지문. 바뀌면 목록을 다시 만든다.
+/// 미리보기 조각마다 따로 두는 표시기 이름 (찾은 곳 강조가 조각별로 기억된다)
+fn segment_id(i: usize) -> egui::Id {
+    egui::Id::unique(("mdedit-segment", i))
+}
+
+/// 미리보기에서 찾은 곳의 바탕색: (찾은 곳, 지금 가리키는 곳)
+fn find_colors(dark: bool) -> (egui::Color32, egui::Color32) {
+    if dark {
+        (egui::Color32::from_rgb(0x5c, 0x4a, 0x12), egui::Color32::from_rgb(0xa8, 0x5a, 0x00))
+    } else {
+        (egui::Color32::from_rgb(0xff, 0xec, 0x99), egui::Color32::from_rgb(0xff, 0xb3, 0x47))
+    }
+}
+
+/// 편집 영역에서 글 위에 덧칠하는 반투명 색: (찾은 곳, 지금 가리키는 곳)
+fn find_overlay_colors() -> (egui::Color32, egui::Color32) {
+    (egui::Color32::from_rgba_unmultiplied(0xff, 0xc8, 0x00, 70), egui::Color32::from_rgba_unmultiplied(0xff, 0x8c, 0x00, 120))
+}
+
+fn md_viewer<'a>(scheme: &str, dark: bool) -> CommonMarkViewer<'a> {
+    let (mark, current) = find_colors(dark);
+    CommonMarkViewer::new().default_implicit_uri_scheme(scheme.to_string()).search_match_color(mark).search_active_match_color(current)
+}
+
 fn tree_signature(root: &Path, files: &[String], empty_dirs: &[String]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     doc::signature(root, files).hash(&mut h);
