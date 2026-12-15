@@ -45,6 +45,9 @@ mdedit.exe [folder | file.md]
 
 You can also drop a folder or an `.md` file onto `mdedit.exe` or onto an open window, or use `File → Open file` / `Open folder`.
 
+Started with no argument, it reopens the folder you had open last time. On the first run, after you closed the folder before exiting, or when that folder no longer exists, it shows an empty start screen. Drop a folder or an `.md` file on it, or click the box in the middle, to open one.
+`File → Close folder` closes the open folder.
+
 The editor shows one project folder at a time. Starting from the location you give it, it walks up the folder tree and uses the first folder that contains a `wiki/` folder or a `CLAUDE.md` file. If it finds neither, it uses the location you gave it.
 Folders named `.git`, `.claude`, `node_modules`, `__pycache__`, `vendor` and `target` are left out of the list.
 

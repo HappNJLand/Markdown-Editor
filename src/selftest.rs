@@ -489,6 +489,46 @@ impl Viewer {
         }
     }
 
+    /// 폴더 닫기와 다시 열기를 돌려 본다. 파일은 바꾸지 않는다.
+    fn run_close_flows(&mut self) {
+        let mut out = Vec::new();
+        let mut check = |name: &str, ok: bool, detail: String| out.push(format!("{} {name}: {detail}", if ok { "OK  " } else { "FAIL" }));
+        let root = self.root.clone();
+        let cur = self.current.clone().unwrap_or_default();
+        let open_before = self.open_dirs.clone();
+        let disk = std::fs::read_to_string(root.join(&cur)).unwrap_or_default();
+
+        check("start", !self.closed && !cur.is_empty() && !self.files.is_empty(), cur.clone());
+        // 1) 변경이 없으면 바로 닫힌다
+        self.request(Action::CloseFolder);
+        check("close", self.closed && self.files.is_empty() && self.current.is_none() && self.confirm.is_none() && !self.editing, format!("{:?}", self.current));
+        check("close-keeps-root", self.root == root && self.open_dirs == open_before, String::new());
+        // 2) 닫힌 상태에서 없는 것을 열려 하면 그대로 닫혀 있고 알려 준다
+        self.open_target(&root.join("없는 폴더"));
+        check("open-missing", self.closed && self.notice.as_ref().is_some_and(|(_, e)| *e), format!("{:?}", self.notice));
+        // 3) 같은 폴더를 다시 열면 펼쳐 둔 폴더가 그대로다
+        self.open_target(&root);
+        check("reopen", !self.closed && !self.files.is_empty() && self.current.is_some() && self.open_dirs == open_before, format!("{:?}", self.current));
+        // 4) 파일로 열면 그 문서가 열린다
+        self.close_folder();
+        self.open_target(&root.join(&cur));
+        check("reopen-file", !self.closed && self.current.as_deref() == Some(cur.as_str()), format!("{:?}", self.current));
+        // 5) 저장하지 않은 변경이 있으면 묻고, 답하기 전에는 닫지 않는다
+        self.start_edit();
+        self.buffer.push_str("\n안 저장");
+        self.request(Action::CloseFolder);
+        check("close-asks", self.confirm.is_some() && !self.closed && self.editing, String::new());
+        // '저장 안 함'을 고른 것처럼
+        self.confirm = None;
+        self.buffer = self.source.clone();
+        self.perform(Action::CloseFolder);
+        check("close-discard", self.closed && std::fs::read_to_string(root.join(&cur)).unwrap_or_default() == disk, String::new());
+
+        if let Ok(p) = std::env::var("MDEDIT_REPORT") {
+            let _ = std::fs::write(p, out.join("\n") + "\n");
+        }
+    }
+
     pub(crate) fn selftest(&mut self, ctx: &egui::Context) {
         let Ok(shot) = std::env::var("MDEDIT_SHOT") else { return };
         let frame = FRAME.fetch_add(1, Ordering::Relaxed);
@@ -548,6 +588,13 @@ impl Viewer {
                 "imgflows" => self.run_image_flows(),
                 "treeflows" => self.run_tree_flows(),
                 "keyflows" => self.run_key_flows(),
+                "closeflows" => self.run_close_flows(),
+                "welcome" => self.close_folder(),
+                // 닫고 끝내면 다음 실행은 빈 화면으로 시작한다
+                "close-exit" => {
+                    self.close_folder();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 "selectdir" => {
                     self.selected = Some(("wiki/places/jeju".into(), true));
                     self.tree_focus = true;
@@ -597,7 +644,16 @@ impl Viewer {
                 }
                 "settings-read" => {
                     if let Ok(report) = std::env::var("MDEDIT_REPORT") {
-                        let _ = std::fs::write(report, format!("{:?} {} lang={} now={:?} system={:?}\n", self.outside_image, self.image_folder, self.lang_choice.key(), crate::lang::get(), crate::lang::system()));
+                        let _ = std::fs::write(report, format!(
+                            "{:?} {} lang={} now={:?} system={:?} closed={} current={:?}\n",
+                            self.outside_image,
+                            self.image_folder,
+                            self.lang_choice.key(),
+                            crate::lang::get(),
+                            crate::lang::system(),
+                            self.closed,
+                            self.current
+                        ));
                     }
                 }
                 "split30" | "split70" => {

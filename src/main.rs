@@ -1,7 +1,7 @@
 //! Markdown Editor (mdedit): 폴더 안의 Markdown 문서를 자기 창에 렌더링해 보여 주고 고칠 수 있는 네이티브 편집기.
 //!
 //! 실행: `mdedit.exe [폴더|파일.md]`. 폴더나 .md 파일을 exe나 열린 창에 끌어다 놓아도 된다.
-//! 보여 줄 폴더는 받은 위치(없으면 exe가 있는 곳)에서 위로 올라가며 wiki/나 CLAUDE.md가 있는 폴더.
+//! 보여 줄 폴더는 받은 위치에서 위로 올라가며 wiki/나 CLAUDE.md가 있는 폴더. 없으면 받은 위치 그대로.
 //!
 //! 단축키: Ctrl+E 편집/보기, Ctrl+S 저장, Ctrl+K 또는 `[[` 링크 넣기, Ctrl+N 새 문서, Ctrl+O 열기,
 //! Ctrl+Enter 미리보기에서도 줄이 바뀌는 줄바꿈(`\`),
@@ -14,6 +14,9 @@
 //! 이름 바꾸기(F2)와 새 폴더는 탐색기처럼 목록에서 제자리 입력한다 (Enter 확정, Esc 취소).
 //! 목록 조작도 탐색기를 따른다: 클릭은 선택, 화살표 클릭·더블클릭은 펼침/접힘,
 //! 방향키로 이동(↑↓)과 펼침/접힘(←→), Enter로 열기, Delete로 삭제.
+//!
+//! 인자 없이 실행하면 지난번에 열어 둔 폴더를 다시 연다. 처음이거나, 폴더를 닫고 끝냈거나, 그 폴더가 사라졌으면
+//! 빈 화면에서 끌어다 놓거나 눌러서 열게 한다. 열어 둔 폴더는 `파일 → 폴더 닫기`로 닫는다.
 //!
 //! 화면 문구는 한국어·영어 두 가지다 (`lang.rs`). 처음에는 Windows 표시 언어를 따르고, 설정에서 바꾼다.
 //!
@@ -91,6 +94,8 @@ enum Action {
     History(isize),
     OpenTarget(PathBuf),
     ExitEdit,
+    /// 열어 둔 폴더를 닫고 빈 화면으로
+    CloseFolder,
     Close,
 }
 
@@ -226,6 +231,8 @@ struct ImageForm {
 
 struct Viewer {
     root: PathBuf,
+    /// 열어 둔 폴더가 없다 (빈 화면)
+    closed: bool,
     files: Vec<String>,
     /// 목록에 함께 보여 줄 빈 폴더
     empty_dirs: Vec<String>,
@@ -333,6 +340,7 @@ impl Viewer {
 
         let mut v = Viewer {
             root: PathBuf::new(),
+            closed: true,
             files: Vec::new(),
             empty_dirs: Vec::new(),
             expand: None,
@@ -389,13 +397,11 @@ impl Viewer {
             scroll_to_top: true,
             last_title: String::new(),
         };
-        let start = target.unwrap_or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(Path::to_path_buf))
-                .unwrap_or_else(|| PathBuf::from("."))
-        });
-        v.open_target(&start);
+        // 받은 것이 없으면 지난번에 열어 둔 폴더를 다시 연다. 그것도 없거나 사라졌으면 빈 화면으로 시작한다.
+        let last = cc.storage.and_then(|s| s.get_string("last_folder")).filter(|p| !p.is_empty()).map(PathBuf::from).filter(|p| p.is_dir());
+        if let Some(start) = target.or(last) {
+            v.open_target(&start);
+        }
         v
     }
 
@@ -426,8 +432,34 @@ impl Viewer {
                 self.buffer.clear();
                 self.render_source();
             }
+            Action::CloseFolder => self.close_folder(),
             Action::Close => self.allow_close = true,
         }
+    }
+
+    /// 열어 둔 폴더를 닫고 빈 화면으로 돌아간다. 펼쳐 둔 폴더는 같은 폴더를 다시 열 때를 위해 남겨 둔다.
+    fn close_folder(&mut self) {
+        self.closed = true;
+        self.editing = false;
+        self.conflict = false;
+        self.buffer.clear();
+        self.source.clear();
+        self.current = None;
+        self.history.clear();
+        self.hist_idx = 0;
+        self.files.clear();
+        self.empty_dirs.clear();
+        self.tree = doc::Dir::default();
+        self.titles.clear();
+        self.segments.clear();
+        self.frontmatter.clear();
+        self.broken.clear();
+        self.error = None;
+        self.notice = None;
+        self.selected = None;
+        self.tree_focus = false;
+        self.filter.clear();
+        self.name_form = None;
     }
 
     /// 폴더나 .md 파일을 연다. 파일이면 그 파일이 든 프로젝트를 루트로 삼고 그 문서를 보여 준다.
@@ -455,6 +487,7 @@ impl Viewer {
             self.selected = None;
         }
         self.root = root;
+        self.closed = false;
         self.history.clear();
         self.hist_idx = 0;
         self.current = None;
@@ -588,7 +621,7 @@ impl Viewer {
 
     /// 1초마다 파일 목록과 현재 문서가 바뀌었는지 본다.
     fn poll(&mut self) {
-        if self.last_poll.elapsed() < Duration::from_secs(1) {
+        if self.closed || self.last_poll.elapsed() < Duration::from_secs(1) {
             return;
         }
         self.last_poll = Instant::now();
@@ -723,13 +756,21 @@ impl Viewer {
     }
 
     fn pick_open_file(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("Markdown", &["md"]).set_directory(&self.root).pick_file() {
+        let mut dialog = rfd::FileDialog::new().add_filter("Markdown", &["md"]);
+        if !self.closed {
+            dialog = dialog.set_directory(&self.root);
+        }
+        if let Some(p) = dialog.pick_file() {
             self.request(Action::OpenTarget(p));
         }
     }
 
     fn pick_open_folder(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().set_directory(&self.root).pick_folder() {
+        let mut dialog = rfd::FileDialog::new();
+        if !self.closed {
+            dialog = dialog.set_directory(&self.root);
+        }
+        if let Some(p) = dialog.pick_folder() {
             self.request(Action::OpenTarget(p));
         }
     }
@@ -905,6 +946,16 @@ impl Viewer {
             self.save(false);
         }
         if dialog_open {
+            return;
+        }
+        if self.closed {
+            // 연 폴더가 없으면 여는 동작만 받는다
+            if open {
+                self.pick_open_file();
+            }
+            if let Some(p) = dropped.into_iter().next() {
+                self.open_target(&p);
+            }
             return;
         }
         if edit {
@@ -1380,7 +1431,7 @@ impl Viewer {
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button(tr("파일", "File"), |ui| {
-                    if ui.button(tr("새 문서 (Ctrl+N)", "New document (Ctrl+N)")).clicked() {
+                    if ui.add_enabled(!self.closed, egui::Button::new(tr("새 문서 (Ctrl+N)", "New document (Ctrl+N)"))).clicked() {
                         let folder = doc::dir_of(self.current.as_deref().unwrap_or("")).to_string();
                         self.open_new_doc(&folder, "", None);
                         ui.close();
@@ -1393,8 +1444,12 @@ impl Viewer {
                         ui.close();
                         self.pick_open_folder();
                     }
+                    if ui.add_enabled(!self.closed, egui::Button::new(tr("폴더 닫기", "Close folder"))).clicked() {
+                        ui.close();
+                        self.request(Action::CloseFolder);
+                    }
                     ui.separator();
-                    if ui.button(tr("가져오기 (프로젝트로 복사)", "Import (copy into project)")).clicked() {
+                    if ui.add_enabled(!self.closed, egui::Button::new(tr("가져오기 (프로젝트로 복사)", "Import (copy into project)"))).clicked() {
                         ui.close();
                         self.pick_import();
                     }
@@ -1483,6 +1538,52 @@ impl Viewer {
                 });
             });
         });
+    }
+
+    /// 연 폴더가 없을 때의 화면: 끌어다 놓거나 눌러서 열라고 안내한다.
+    fn welcome(&mut self, ui: &mut egui::Ui) {
+        let (mut pick_folder, mut pick_file) = (false, false);
+        egui::CentralPanel::default().show(ui, |ui| {
+            let avail = ui.available_rect_before_wrap();
+            let size = egui::vec2((avail.width() - 40.0).clamp(200.0, 480.0), 230.0);
+            let rect = egui::Rect::from_center_size(avail.center(), size);
+            let zone = ui.interact(rect, ui.scope_id().with("welcome-drop"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            // 파일을 끌고 창 위에 올라와 있을 때도 상자를 밝힌다
+            let lit = zone.hovered() || ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+            let visuals = ui.visuals().clone();
+            if lit {
+                ui.painter().rect_filled(rect, 10.0, visuals.faint_bg_color);
+            }
+            let stroke = egui::Stroke::new(1.5, if lit { visuals.selection.stroke.color } else { visuals.weak_text_color() });
+            let corners = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()];
+            ui.painter().extend(egui::Shape::dashed_line(&corners, stroke, 8.0, 6.0));
+            pick_folder = zone.clicked();
+
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(16.0)), |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(30.0);
+                    let title = tr("폴더나 .md 파일을 여기에 끌어다 놓으세요", "Drop a folder or an .md file here");
+                    ui.add(egui::Label::new(egui::RichText::new(title).size(18.0).strong()).selectable(false));
+                    ui.add_space(6.0);
+                    let hint = tr("또는 이 상자를 눌러 폴더를 엽니다", "or click this box to open a folder");
+                    ui.add(egui::Label::new(egui::RichText::new(hint).weak()).selectable(false));
+                    ui.add_space(20.0);
+                    pick_folder |= ui.button(tr("폴더 열기", "Open folder")).clicked();
+                    ui.add_space(4.0);
+                    pick_file = ui.button(tr("파일 열기 (Ctrl+O)", "Open file (Ctrl+O)")).clicked();
+                });
+            });
+            if let Some((n, is_error)) = &self.notice {
+                let color = if *is_error { visuals.error_fg_color } else { visuals.weak_text_color() };
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                ui.painter().text(egui::pos2(rect.center().x, rect.bottom() + 20.0), egui::Align2::CENTER_CENTER, n, font, color);
+            }
+        });
+        if pick_file {
+            self.pick_open_file();
+        } else if pick_folder {
+            self.pick_open_folder();
+        }
     }
 
     fn content(&mut self, ui: &mut egui::Ui) {
@@ -2271,11 +2372,17 @@ impl eframe::App for Viewer {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.menu_bar(ui);
-        self.side_panel(ui);
-        self.top_bar(ui);
-        self.content(ui);
+        if self.closed {
+            self.welcome(ui);
+        } else {
+            self.side_panel(ui);
+            self.top_bar(ui);
+            self.content(ui);
+        }
         self.dialogs(&ctx);
-        self.intercept_links(&ctx);
+        if !self.closed {
+            self.intercept_links(&ctx);
+        }
         self.update_title(&ctx);
     }
 
@@ -2286,6 +2393,8 @@ impl eframe::App for Viewer {
         storage.set_string("image_folder", self.image_folder.clone());
         storage.set_string("lang", self.lang_choice.key().into());
         storage.set_string("tree_root", self.root.to_string_lossy().into_owned());
+        // 다음 실행에서 다시 열 폴더. 닫고 끝냈으면 비워 둔다
+        storage.set_string("last_folder", if self.closed { String::new() } else { self.root.to_string_lossy().into_owned() });
         let mut open: Vec<&str> = self.open_dirs.iter().map(String::as_str).collect();
         open.sort_unstable();
         storage.set_string("tree_open", open.join("\n"));
