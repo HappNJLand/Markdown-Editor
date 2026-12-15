@@ -55,6 +55,8 @@ const MIN_PANE: f32 = 240.0;
 const SPLIT_HANDLE: f32 = 8.0;
 /// 끌어서 줄일 수 있는 이미지의 최소 폭
 const MIN_IMAGE: f32 = 40.0;
+/// svg를 그릴 때 한 변의 최대 픽셀 수
+const MAX_SVG_PIXELS: u32 = 4096;
 /// 이미지 오른쪽 아래 크기 조절 손잡이의 한 변
 const IMAGE_HANDLE: f32 = 14.0;
 /// 끌어서 늘릴 수 있는 이미지의 최대 높이
@@ -1836,6 +1838,18 @@ impl Viewer {
         };
         let dragging = self.resizing.filter(|(line, _)| *line == img.line).map(|(_, s)| s);
         let size = dragging.unwrap_or(base);
+        // svg는 보여 주는 크기로 다시 그려야 키워도 흐려지지 않는다. 끄는 동안에는 매번 다시 그리지 않는다.
+        let texture = if dragging.is_none() && egui::load::has_extension(&uri, "svg") {
+            let ppp = ui.ctx().pixels_per_point();
+            let px = |v: f32| ((v * ppp).round() as u32).clamp(1, MAX_SVG_PIXELS);
+            let hint = egui::load::SizeHint::Size { width: px(size.x), height: px(size.y), maintain_aspect_ratio: false };
+            match ui.ctx().try_load_texture(&uri, egui::TextureOptions::default(), hint) {
+                Ok(egui::load::TexturePoll::Ready { texture }) => texture,
+                _ => texture,
+            }
+        } else {
+            texture
+        };
         let resp = ui.add(egui::Image::from_texture(texture).maintain_aspect_ratio(false).fit_to_exact_size(size));
         let rect = resp.rect;
         if !img.alt.is_empty() {

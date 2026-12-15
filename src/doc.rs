@@ -694,7 +694,7 @@ pub fn clamp_split(ratio: f32, total: f32, min: f32) -> f32 {
 // 이미지
 
 /// 뷰어가 그릴 수 있는 이미지 확장자
-pub const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
+pub const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"];
 
 pub fn is_image(path: &Path) -> bool {
     path.extension().is_some_and(|e| IMAGE_EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
@@ -1009,6 +1009,7 @@ mod tests {
         assert_eq!(file_uri(Path::new(r"\\server\share\a.png")), "file://server/share/a.png");
         assert_eq!(plain_path(Path::new(r"C:\Users\me\그림.png")), "C:/Users/me/그림.png");
         assert!(is_image(Path::new("a.PNG")) && is_image(Path::new("b.webp")) && !is_image(Path::new("c.md")) && !is_image(Path::new("png")));
+        assert!(is_image(Path::new("d.svg")) && is_image(Path::new("e.BMP")) && !is_image(Path::new("svg")));
     }
 
     #[test]

@@ -285,6 +285,14 @@ impl Viewer {
         self.insert_images(vec![self.root.join("wiki/tips/지도 그림.png")]);
         check("inside", self.image_form.is_none() && last(self) == "![지도 그림](<../../tips/지도 그림.png>)", last(self));
 
+        // 2-1) svg와 bmp도 이미지로 넣는다
+        for name in ["도형.svg", "점.bmp"] {
+            let p = self.root.join("wiki/tips").join(name);
+            self.insert_images(vec![p.clone()]);
+            let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+            check(&format!("inside-{name}"), crate::doc::is_image(&p) && self.image_form.is_none() && last(self) == format!("![{stem}](../../tips/{name})"), last(self));
+        }
+
         // 3) 밖의 이미지는 묻는다. 답하기 전에는 아무것도 하지 않는다
         let before = self.buffer.clone();
         self.insert_images(vec![ext.clone()]);
