@@ -467,14 +467,14 @@ impl Viewer {
         let target = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
         let (root, file) = if target.is_file() {
             if !target.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
-                self.notice = Some((trf!(".md 파일이 아닙니다: {}", "Not an .md file: {}", target.display()), true));
+                self.notice = Some((trf!(".md 파일이 아닙니다: {}", "Not an .md file: {}", doc::plain_path(&target).replace('/', "\\")), true));
                 return;
             }
             (doc::find_root(target.parent().unwrap_or(&target)), Some(target.clone()))
         } else if target.is_dir() {
             (doc::find_root(&target), None)
         } else {
-            self.notice = Some((trf!("열 수 없습니다: {}", "Cannot open: {}", target.display()), true));
+            self.notice = Some((trf!("열 수 없습니다: {}", "Cannot open: {}", doc::plain_path(&target).replace('/', "\\")), true));
             return;
         };
         if self.root != root {
