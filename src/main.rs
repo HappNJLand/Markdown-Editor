@@ -62,6 +62,8 @@ const IMAGE_HANDLE: f32 = 14.0;
 /// 끌어서 늘릴 수 있는 이미지의 최대 높이
 /// 목록에서 한 단계 들여쓰는 폭
 const TREE_INDENT: f32 = 16.0;
+/// 목록 안의 표를 목록 글에 맞춰 들여 그리는 폭 (들여쓰기 한 단계)
+const LIST_INDENT: f32 = 22.0;
 const MAX_IMAGE_HEIGHT: f32 = 4000.0;
 
 /// 이미지 크기 조절 손잡이
@@ -266,6 +268,8 @@ struct Viewer {
 
     frontmatter: doc::Frontmatter,
     segments: Vec<Segment>,
+    /// 조각마다 본문에서 시작하는 줄 (0부터)
+    seg_lines: Vec<usize>,
     /// 본문(프론트매터 뒤)이 원문의 몇 번째 줄에서 시작하는지
     body_line0: usize,
     broken: Vec<String>,
@@ -369,6 +373,7 @@ impl Viewer {
             crlf: false,
             frontmatter: Vec::new(),
             segments: Vec::new(),
+            seg_lines: Vec::new(),
             body_line0: 0,
             broken: Vec::new(),
             rendered_hash: 0,
@@ -618,7 +623,7 @@ impl Viewer {
         let (fm, body) = doc::split_frontmatter(text);
         self.frontmatter = fm;
         self.body_line0 = text[..text.len() - body.len()].matches('\n').count();
-        self.segments = doc::split_segments(body);
+        (self.seg_lines, self.segments) = doc::split_segments_lines(body).into_iter().unzip();
         self.broken = doc::link_targets(body)
             .into_iter()
             .filter_map(|t| match doc::resolve_link(&cur, &t) {
@@ -1793,6 +1798,16 @@ impl Viewer {
                 Segment::Normal(md) => {
                     ui.push_id(i, |ui| {
                         CommonMarkViewer::new().default_implicit_uri_scheme(scheme.clone()).show(ui, &mut self.cache, md);
+                    });
+                }
+                Segment::Table(md, indent) => {
+                    ui.push_id(i, |ui| {
+                        ui.horizontal_top(|ui| {
+                            ui.add_space(LIST_INDENT * (indent / 2).clamp(1, 4) as f32);
+                            ui.vertical(|ui| {
+                                CommonMarkViewer::new().default_implicit_uri_scheme(scheme.clone()).show(ui, &mut self.cache, md);
+                            });
+                        });
                     });
                 }
                 Segment::Pending(md) => {

@@ -202,6 +202,9 @@ pub enum Segment {
     Pending(String),
     /// 한 줄에 혼자 있는 이미지
     Image(ImageRef),
+    /// 목록 항목 안에 들여 쓴 표 (들여쓰기를 뗀 마크다운, 들여 쓴 칸 수).
+    /// 목록 안에 그대로 두면 표가 글 옆에 붙어 그려져서 따로 떼어 그린다.
+    Table(String, usize),
 }
 
 /// 이미지에 지정한 크기(px): (가로, 세로). 세로가 없으면 원본 비율을 따른다. 전체가 없으면 원본 크기.
@@ -218,12 +221,20 @@ pub struct ImageRef {
     pub line: usize,
 }
 
-/// 본문을 `> 미정` 인용 블록과 나머지로 나눈다. 코드 블록 안은 건드리지 않는다.
+/// 본문을 `> 미정` 인용 블록, 혼자 있는 이미지, 목록 안의 표와 나머지로 나눈다. 코드 블록 안은 건드리지 않는다.
+#[cfg(test)]
 pub fn split_segments(body: &str) -> Vec<Segment> {
+    split_segments_lines(body).into_iter().map(|(_, s)| s).collect()
+}
+
+/// [`split_segments`]와 같되, 조각마다 본문에서 시작하는 줄(0부터)을 함께 돌려준다.
+pub fn split_segments_lines(body: &str) -> Vec<(usize, Segment)> {
     let lines: Vec<&str> = body.lines().collect();
     let mut segs = Vec::new();
     let mut normal = String::new();
+    let mut normal_at = 0;
     let mut fence: Option<&str> = None;
+    let mut in_list = false;
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
@@ -235,6 +246,7 @@ pub fn split_segments(body: &str) -> Vec<Segment> {
         } else if t.starts_with("```") || t.starts_with("~~~") {
             fence = Some(&t[..3]);
         } else if quote_inner(line).is_some_and(|s| s.trim_start().starts_with("미정")) {
+            let at = i;
             let mut inner = String::new();
             while i < lines.len() {
                 let Some(s) = quote_inner(lines[i]) else { break };
@@ -242,21 +254,55 @@ pub fn split_segments(body: &str) -> Vec<Segment> {
                 inner.push('\n');
                 i += 1;
             }
-            push_normal(&mut segs, &mut normal);
-            segs.push(Segment::Pending(inner));
+            push_normal(&mut segs, &mut normal, normal_at);
+            segs.push((at, Segment::Pending(inner)));
+            normal_at = i;
             continue;
         } else if let Some((alt, size, url)) = parse_image_line(line) {
-            push_normal(&mut segs, &mut normal);
-            segs.push(Segment::Image(ImageRef { alt, url, size, line: i }));
+            push_normal(&mut segs, &mut normal, normal_at);
+            segs.push((i, Segment::Image(ImageRef { alt, url, size, line: i })));
             i += 1;
+            normal_at = i;
             continue;
+        } else if in_list && line.starts_with("  ") && t.starts_with('|') && lines.get(i + 1).is_some_and(|l| is_table_rule(l)) {
+            let at = i;
+            let indent = line.len() - t.len();
+            let mut table = String::new();
+            while i < lines.len() && lines[i].trim_start().starts_with('|') {
+                table.push_str(lines[i].trim_start());
+                table.push('\n');
+                i += 1;
+            }
+            push_normal(&mut segs, &mut normal, normal_at);
+            segs.push((at, Segment::Table(table, indent)));
+            normal_at = i;
+            continue;
+        } else if is_list_item(t) {
+            in_list = true;
+        } else if !t.is_empty() && t.len() == line.len() {
+            in_list = false;
         }
         normal.push_str(line);
         normal.push('\n');
         i += 1;
     }
-    push_normal(&mut segs, &mut normal);
+    push_normal(&mut segs, &mut normal, normal_at);
     segs
+}
+
+/// 목록 항목을 시작하는 줄인지 (`- `, `* `, `+ `, `1. `, `1) `)
+fn is_list_item(t: &str) -> bool {
+    if ["- ", "* ", "+ "].iter().any(|m| t.starts_with(m)) {
+        return true;
+    }
+    let rest = t.trim_start_matches(|c: char| c.is_ascii_digit());
+    rest.len() < t.len() && (rest.starts_with(". ") || rest.starts_with(") "))
+}
+
+/// 표의 머리글 아래 구분 줄인지 (`|---|:--:|`)
+fn is_table_rule(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('|') && t.contains('-') && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
 }
 
 /// 인용 줄(`> ...`, 앞 공백 3칸까지)이면 `>`와 뒤 공백 하나를 뗀 내용을 돌려준다.
@@ -269,9 +315,9 @@ fn quote_inner(line: &str) -> Option<&str> {
     Some(s.strip_prefix(' ').unwrap_or(s))
 }
 
-fn push_normal(segs: &mut Vec<Segment>, normal: &mut String) {
+fn push_normal(segs: &mut Vec<(usize, Segment)>, normal: &mut String, at: usize) {
     if !normal.trim().is_empty() {
-        segs.push(Segment::Normal(std::mem::take(normal)));
+        segs.push((at, Segment::Normal(std::mem::take(normal))));
     } else {
         normal.clear();
     }
@@ -988,6 +1034,12 @@ mod tests {
         assert!(!rewrite_line(&mut s, 0, |l| set_image_size(l, Some((80, None)))));
         assert!(!rewrite_line(&mut s, 9, |l| set_image_size(l, Some((80, None)))));
 
+        // 목록 안에 들여 쓴 표는 따로 떼고, 목록 밖의 표와 코드 블록 안은 그대로 둔다
+        let segs = split_segments_lines("- 가\n\n  | a | b |\n  |---|---|\n  | 1 | 2 |\n- 나\n\n글\n\n| c |\n|---|\n\n- 다\n  ```\n  | x |\n  |---|\n  ```\n");
+        assert_eq!(segs.len(), 3, "{segs:?}");
+        assert_eq!(segs[0], (0, Segment::Normal("- 가\n\n".into())));
+        assert_eq!(segs[1], (2, Segment::Table("| a | b |\n|---|---|\n| 1 | 2 |\n".into(), 2)));
+        assert_eq!(segs[2].0, 5);
         let segs = split_segments("글\n\n![a|50](a.png)\n\n```\n![b](b.png)\n```\n");
         assert_eq!(segs.len(), 3);
         assert_eq!(segs[1], Segment::Image(ImageRef { alt: "a".into(), url: "a.png".into(), size: Some((50, None)), line: 2 }));
