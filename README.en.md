@@ -82,11 +82,25 @@ Start at `wiki/index.md`, then open `wiki/reference/formatting.md` and press `Ct
 | `F2` | Rename (`Enter` to confirm, `Esc` to cancel) |
 | `Delete` | Move to the Recycle Bin (asks first) |
 
+## Settings
+
+Change these under `Settings` in the menu bar.
+
+| Setting | What it does |
+|---|---|
+| Language | System default, 한국어, English |
+| When inserting an image from outside the project folder | Ask every time, copy into the project without asking, or link to the original path without asking |
+| Folder to copy images into | A folder name under the document's folder. Leave it empty to copy next to the document |
+| Preview follows the cursor while editing | When on, the preview shows the part where the cursor is in the editor. It is on at first, and the `Follow` badge at the top right of the preview toggles it too |
+
+Light and dark are switched with the button at the top right of the window.
+
 ## Good to know
 
 - Windows only. It has been used on Windows 11.
 - Markdown has no syntax for image size, so a sized image is written as an HTML `<img>` tag. The older `![alt|300](path)` notation is still read, and becomes `<img>` when you resize that image again.
 - Only an image that is alone on its line can be resized.
+- The preview follows the cursor block by block (headings, paragraphs). Inside a long list or table it goes to an approximate position.
 - A quote block that starts with `미정` (Korean for "undecided") is highlighted. This comes from the notes the editor was first written for.
 - Settings are kept in `%APPDATA%\mdedit`.
 - Comments in the source code are written in Korean.
@@ -97,7 +111,7 @@ Start at `wiki/index.md`, then open `wiki/reference/formatting.md` and press `Ct
 cargo test
 ```
 
-`src/doc.rs` holds the logic that does not depend on the window (file list, links, images, names) together with its tests. `src/main.rs` is the window. `src/lang.rs` holds the language switch; each piece of interface text is written in both languages where it is used. `src/selftest.rs` is a debug-only helper that drives the window through its states against a copy of `examples/ko`.
+`src/doc.rs` holds the logic that does not depend on the window (file list, links, images, names) together with its tests. `src/find.rs` holds the text handling for find and replace together with its tests. `src/main.rs` is the window. `src/lang.rs` holds the language switch; each piece of interface text is written in both languages where it is used. `src/selftest.rs` is a debug-only helper that drives the window through its states against a copy of `examples/ko`.
 
 ## License
 
