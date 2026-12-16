@@ -194,6 +194,25 @@ fn strip_brackets(v: &str) -> String {
     v.strip_prefix('[').and_then(|x| x.strip_suffix(']')).unwrap_or(v).to_string()
 }
 
+/// `text`의 `line`번째 줄(0부터)이 시작하는 바이트 위치. 줄 수를 넘으면 글의 끝.
+pub fn line_start(text: &str, line: usize) -> usize {
+    match line {
+        0 => 0,
+        n => text.match_indices('\n').nth(n - 1).map_or(text.len(), |(i, _)| i + 1),
+    }
+}
+
+/// (원문 위치, 화면 세로 위치) 기준점 사이를 곧게 이어 `offset`의 세로 위치를 어림한다.
+/// 기준점은 원문 위치 순서로 준다. 범위를 벗어나면 가까운 끝의 값.
+pub fn interpolate_y(anchors: &[(usize, f32)], offset: usize) -> f32 {
+    let i = anchors.partition_point(|&(o, _)| o <= offset);
+    match (i.checked_sub(1).and_then(|j| anchors.get(j)), anchors.get(i)) {
+        (Some(&(a, ya)), Some(&(b, yb))) if b > a => ya + (yb - ya) * (offset - a) as f32 / (b - a) as f32,
+        (Some(&(_, y)), _) | (None, Some(&(_, y))) => y,
+        (None, None) => 0.0,
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Segment {
     /// 보통 마크다운
@@ -1131,6 +1150,26 @@ mod tests {
         assert_eq!(moved_path("a/b/c.md", "a/b", "a/x").as_deref(), Some("a/x/c.md"));
         assert_eq!(moved_path("a/b", "a/b", "a/x").as_deref(), Some("a/x"));
         assert_eq!(moved_path("a/bc/d.md", "a/b", "a/x"), None);
+    }
+
+    #[test]
+    fn line_positions_are_interpolated() {
+        let text = "가\n\n나다\n";
+        assert_eq!(line_start(text, 0), 0);
+        assert_eq!(line_start(text, 1), 4);
+        assert_eq!(line_start(text, 2), 5);
+        assert_eq!(line_start(text, 3), text.len());
+        assert_eq!(line_start(text, 9), text.len());
+        // 블록 둘: 0..10이 0~20px, 30..40이 50~70px. 사이(목록·표 등)는 곧게 잇는다.
+        let anchors = [(0, 0.0), (10, 20.0), (30, 50.0), (40, 70.0)];
+        assert_eq!(interpolate_y(&anchors, 0), 0.0);
+        assert_eq!(interpolate_y(&anchors, 5), 10.0);
+        assert_eq!(interpolate_y(&anchors, 20), 35.0);
+        assert_eq!(interpolate_y(&anchors, 30), 50.0);
+        assert_eq!(interpolate_y(&anchors, 99), 70.0);
+        assert_eq!(interpolate_y(&[], 3), 0.0);
+        // 같은 위치의 기준점이 겹치면 뒤의 값
+        assert_eq!(interpolate_y(&[(0, 4.0), (0, 9.0), (8, 17.0)], 0), 9.0);
     }
 
     #[test]

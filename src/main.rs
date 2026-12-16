@@ -35,6 +35,7 @@ mod selftest;
 use doc::{Link, Segment};
 use lang::tr;
 use eframe::egui;
+use egui_commonmark_backend::misc::viewer_cache;
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer, SearchOptions};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -59,6 +60,10 @@ const MAX_HITS: usize = 2000;
 const MIN_PANE: f32 = 240.0;
 /// 두 영역 사이 경계선(끌 수 있는 부분)의 폭
 const SPLIT_HANDLE: f32 = 8.0;
+/// 커서 줄을 따라갈 때 미리보기에서 보여야 하는 높이 (글 한 줄 남짓)
+const FOLLOW_LINE: f32 = 28.0;
+/// 미리보기를 옮긴 뒤 '따라가기' 표시가 밝아져 있는 시간(초)
+const FOLLOW_FLASH: f32 = 0.9;
 /// 끌어서 줄일 수 있는 이미지의 최소 폭
 const MIN_IMAGE: f32 = 40.0;
 /// svg를 그릴 때 한 변의 최대 픽셀 수
@@ -399,6 +404,18 @@ struct Viewer {
     preview_to_top: bool,
     /// 편집 칸과 미리보기의 세로 스크롤 위치 (점검에서 읽는다)
     pane_scroll: [f32; 2],
+    /// 편집 칸의 커서 줄에 맞춰 미리보기를 옮긴다 (설정)
+    follow_cursor: bool,
+    /// 지난 프레임에 커서가 있던 줄(문서 전체 기준). 문서를 열거나 편집을 시작하면 비운다:
+    /// 처음 본 줄은 기준으로만 삼아, 열자마자 미리보기가 움직이지 않게 한다.
+    follow_line: Option<usize>,
+    /// 커서 줄이 바뀌어 이번에 미리보기를 맞춰야 한다
+    follow_pending: bool,
+    /// 미리보기를 마지막으로 옮긴 때 (표시를 잠깐 밝히는 데 쓴다)
+    follow_flash: Option<Instant>,
+    /// 커서 줄에 해당하는 미리보기 세로 범위와 보이는 범위: [줄 위, 줄 아래, 화면 위, 화면 아래].
+    /// 본문 맨 위를 0으로 한 값이다 (점검에서 읽는다).
+    follow_view: Option<[f32; 4]>,
     last_title: String,
 }
 
@@ -415,6 +432,8 @@ impl Viewer {
 
         let split = cc.storage.and_then(|s| s.get_string("split")).and_then(|s| s.parse().ok()).unwrap_or(0.5);
 
+        // 따로 끄지 않았으면 켠다
+        let follow_cursor = cc.storage.and_then(|s| s.get_string("follow_cursor")).is_none_or(|v| v != "off");
         let outside_image = OutsideImage::from_key(&cc.storage.and_then(|s| s.get_string("outside_image")).unwrap_or_default());
         let image_folder = cc
             .storage
@@ -492,6 +511,11 @@ impl Viewer {
             editor_to_top: true,
             preview_to_top: true,
             pane_scroll: [0.0; 2],
+            follow_cursor,
+            follow_line: None,
+            follow_pending: false,
+            follow_flash: None,
+            follow_view: None,
             last_title: String::new(),
         };
         // 받은 것이 없으면 지난번에 열어 둔 폴더를 다시 연다. 그것도 없거나 사라졌으면 빈 화면으로 시작한다.
@@ -652,6 +676,7 @@ impl Viewer {
         self.scroll_to_top = true;
         self.editor_to_top = true;
         self.preview_to_top = true;
+        self.follow_line = None;
         self.notice = None;
         self.check_edit_after_nav();
     }
@@ -709,6 +734,11 @@ impl Viewer {
         self.frontmatter = fm;
         self.body_line0 = text[..text.len() - body.len()].matches('\n').count();
         (self.seg_lines, self.segments) = doc::split_segments_lines(body).into_iter().unzip();
+        // 미리보기 라이브러리는 블록 위치를 폭이 바뀔 때만 다시 잰다. 글이 바뀌었으니 다시 재게 비운다
+        // (커서 줄을 미리보기 위치로 옮길 때 쓴다).
+        for i in 0..self.segments.len() {
+            viewer_cache(&mut self.cache, &segment_id(i)).split_points.clear();
+        }
         self.broken = doc::link_targets(body)
             .into_iter()
             .filter_map(|t| match doc::resolve_link(&cur, &t) {
@@ -758,6 +788,8 @@ impl Viewer {
         self.conflict = false;
         self.buffer = self.source.clone();
         self.focus_editor = true;
+        self.follow_line = None;
+        self.follow_pending = false;
     }
 
     /// 저장한다. 밖에서 바뀐 파일은 `force` 없이는 덮어쓰지 않는다.
@@ -2321,6 +2353,7 @@ impl Viewer {
             ui.add_space(60.0);
         });
         self.pane_scroll[1] = preview.state.clamped_offset().y;
+        self.follow_badge(ui, right);
         ui.allocate_rect(area, egui::Sense::hover());
     }
 
@@ -2359,6 +2392,14 @@ impl Viewer {
                 .show(ui);
             if let Some(r) = out.cursor_range {
                 self.cursor = Some((r.primary.index.into(), r.secondary.index.into()));
+            }
+            // 커서 줄이 바뀌면 미리보기를 그 줄에 맞춘다
+            if let (Some(_), Some((p, _))) = (out.cursor_range, self.cursor) {
+                let line = self.buffer.chars().take(p).filter(|&c| c == '\n').count();
+                if self.follow_line.is_some_and(|l| l != line) {
+                    self.follow_pending = true;
+                }
+                self.follow_line = Some(line);
             }
             // Ctrl+Enter 줄바꿈은 편집 영역이 이번 입력을 반영한 뒤의 커서에 넣는다.
             // 한글을 조합하는 중에 누르면 글자 확정과 키가 함께 들어와, 키를 받은 자리에서 넣으면 마지막 글자 앞에 들어간다.
@@ -2430,6 +2471,7 @@ impl Viewer {
         // 강조 범위는 그리는 글과 반드시 같은 글에서 구한 것이어야 한다 (어긋나면 글자 중간을 가리킬 수 있다).
         // 이번 프레임에 글이 바뀌었으면 그리기 직전에 다시 맞춘다.
         self.find_sync();
+        let content_top = ui.cursor().top();
         let dark = ui.visuals().dark_mode;
         if !self.frontmatter.is_empty() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -2463,47 +2505,153 @@ impl Viewer {
             (egui::Color32::from_rgb(0xff, 0xf6, 0xe0), egui::Color32::from_rgb(0xe0, 0xa5, 0x26))
         };
         let segments = std::mem::take(&mut self.segments);
+        // 조각마다 [조각 위, 마크다운을 그리기 시작한 곳, 조각 아래]의 화면 세로 위치 (커서 줄 따라가기에 쓴다)
+        let mut spans: Vec<[f32; 3]> = Vec::with_capacity(segments.len());
         for (i, seg) in segments.iter().enumerate() {
-            match seg {
+            let top = ui.cursor().top();
+            let viewer_top = match seg {
                 Segment::Image(img) => {
                     ui.push_id(i, |ui| self.image_block(ui, img));
+                    top
                 }
                 Segment::Normal(md) => {
                     ui.push_id(i, |ui| {
+                        let t = ui.cursor().top();
                         md_viewer(&scheme, dark).show_with_id(segment_id(i), ui, &mut self.cache, md);
-                    });
+                        t
+                    })
+                    .inner
                 }
                 Segment::Table(md, indent) => {
                     ui.push_id(i, |ui| {
                         ui.horizontal_top(|ui| {
                             ui.add_space(LIST_INDENT * (indent / 2).clamp(1, 4) as f32);
                             ui.vertical(|ui| {
+                                let t = ui.cursor().top();
                                 md_viewer(&scheme, dark).show_with_id(segment_id(i), ui, &mut self.cache, md);
-                            });
-                        });
-                    });
+                                t
+                            })
+                            .inner
+                        })
+                        .inner
+                    })
+                    .inner
                 }
                 Segment::Pending(md) => {
                     ui.add_space(4.0);
-                    ui.push_id(i, |ui| {
-                        egui::Frame::new()
-                            .fill(pending_bg)
-                            .stroke(egui::Stroke::new(1.0, pending_line))
-                            .corner_radius(6)
-                            .inner_margin(egui::Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                md_viewer(&scheme, dark).show_with_id(segment_id(i), ui, &mut self.cache, md);
-                            });
-                    });
+                    let t = ui
+                        .push_id(i, |ui| {
+                            egui::Frame::new()
+                                .fill(pending_bg)
+                                .stroke(egui::Stroke::new(1.0, pending_line))
+                                .corner_radius(6)
+                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let t = ui.cursor().top();
+                                    md_viewer(&scheme, dark).show_with_id(segment_id(i), ui, &mut self.cache, md);
+                                    t
+                                })
+                                .inner
+                        })
+                        .inner;
                     ui.add_space(4.0);
+                    t
                 }
-            }
+            };
+            spans.push([top, viewer_top, ui.cursor().top()]);
         }
         self.segments = segments;
+        self.follow_preview(ui, content_top, &spans);
         if let Some((line, width)) = self.resized.take() {
             self.apply_resize(line, width);
         }
+    }
+
+    /// 편집 칸의 커서 줄에 해당하는 곳이 미리보기에 보이게 한다 (설정 `follow_cursor`).
+    /// 이미 보이면 그대로 두고, 화면 밖이면 가운데쯤 오게 옮긴다. 커서 줄이 바뀐 프레임에만 옮긴다.
+    fn follow_preview(&mut self, ui: &egui::Ui, content_top: f32, spans: &[[f32; 3]]) {
+        self.follow_view = None;
+        let pending = std::mem::take(&mut self.follow_pending);
+        if !self.editing || !self.follow_cursor {
+            return;
+        }
+        let Some(line) = self.follow_line else { return };
+        let (y0, y1) = self.cursor_span(line, content_top, spans);
+        let clip = ui.clip_rect();
+        self.follow_view = Some([y0 - content_top, y1 - content_top, clip.top() - content_top, clip.bottom() - content_top]);
+        if pending && (y0 < clip.top() || y1 > clip.bottom()) {
+            let target = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), y0..=y1);
+            ui.scroll_to_rect(target, Some(egui::Align::Center));
+            self.follow_flash = Some(Instant::now());
+        }
+    }
+
+    /// 문서의 `line`번째 줄이 미리보기에서 차지하는 화면 세로 범위 (블록 단위로 어림한다).
+    /// 미리보기 라이브러리가 문단·제목·코드 블록마다 적어 둔 (원문 위치, 화면 위치)를 기준점으로 삼고,
+    /// 그 사이(목록·표·인용)는 곧게 이어 어림한다.
+    fn cursor_span(&mut self, line: usize, content_top: f32, spans: &[[f32; 3]]) -> (f32, f32) {
+        let top_of_doc = (content_top, content_top + FOLLOW_LINE);
+        // 머리말 안이면 맨 위
+        let Some(body_line) = line.checked_sub(self.body_line0) else { return top_of_doc };
+        let Some(i) = self.seg_lines.partition_point(|&l| l <= body_line).checked_sub(1) else { return top_of_doc };
+        let Some(&[top, viewer_top, bottom]) = spans.get(i) else { return top_of_doc };
+        let (offset, len) = match self.segments.get(i) {
+            Some(Segment::Normal(md) | Segment::Pending(md) | Segment::Table(md, _)) => (doc::line_start(md, body_line - self.seg_lines[i]), md.len()),
+            // 이미지는 위쪽이 보이면 된다
+            Some(Segment::Image(_)) | None => return (top, bottom.min(top + 4.0 * FOLLOW_LINE)),
+        };
+        let mut anchors = vec![(0, viewer_top)];
+        for sp in &viewer_cache(&mut self.cache, &segment_id(i)).split_points {
+            anchors.push((sp.src_span.start, viewer_top + sp.vstart.y));
+            anchors.push((sp.src_span.end, viewer_top + sp.vend.y));
+        }
+        anchors.push((len, bottom));
+        let y = doc::interpolate_y(&anchors, offset).clamp(top, bottom.max(top));
+        (y, (y + FOLLOW_LINE).min(bottom.max(y)))
+    }
+
+    /// 미리보기 오른쪽 위의 '따라가기' 표시. 켜져 있으면 반투명하게 떠 있다가 미리보기를 옮기는 순간 밝아진다.
+    /// 누르면 켜고 끈다 (설정 창의 체크 상자와 같은 값).
+    fn follow_badge(&mut self, ui: &mut egui::Ui, pane: egui::Rect) {
+        let on = self.follow_cursor;
+        let text = if on { tr("● 따라가기", "● Follow") } else { tr("○ 따라가기 꺼짐", "○ Follow off") };
+        let font = egui::TextStyle::Small.resolve(ui.style());
+        let galley = ui.painter().layout_no_wrap(text.to_owned(), font, egui::Color32::PLACEHOLDER);
+        let size = galley.size() + egui::vec2(16.0, 8.0);
+        // 세로 스크롤 막대를 가리지 않게 안쪽으로 들인다
+        let rect = egui::Rect::from_min_size(egui::pos2(pane.right() - size.x - 18.0, pane.top() + 6.0), size);
+        let resp = ui
+            .interact(rect, ui.scope_id().with("follow-badge"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tr(
+                "편집 칸의 커서가 있는 곳으로 미리보기를 옮깁니다. 눌러서 켜거나 끕니다. (설정에서도 바꿀 수 있습니다)",
+                "Moves the preview to where the cursor is in the editor. Click to turn it on or off. (Also in Settings)",
+            ));
+        if resp.clicked() {
+            self.follow_cursor = !on;
+            // 표시를 눌러도 쓰던 자리에서 계속 칠 수 있게 편집 칸으로 포커스를 돌려준다
+            self.focus_editor = true;
+        }
+        // 방금 미리보기를 옮겼으면 밝혔다가 서서히 되돌린다
+        let flash = self.follow_flash.map_or(0.0, |t| (1.0 - t.elapsed().as_secs_f32() / FOLLOW_FLASH).max(0.0));
+        if on && flash > 0.0 {
+            ui.ctx().request_repaint();
+        }
+        let hover = if resp.hovered() { 0.2 } else { 0.0 };
+        let (fill, ink, alpha) = if on {
+            (ui.visuals().selection.bg_fill, ui.visuals().strong_text_color(), 0.55 + 0.45 * flash)
+        } else {
+            (ui.visuals().widgets.inactive.bg_fill, ui.visuals().text_color(), 0.5)
+        };
+        let alpha = (alpha + hover).min(1.0);
+        ui.painter().rect_filled(rect, 10.0, fill.gamma_multiply(alpha));
+        if on && flash > 0.0 {
+            // 옮기는 순간에는 테두리에 불이 들어온다
+            let glow = egui::Stroke::new(1.5, ui.visuals().selection.stroke.color.gamma_multiply(flash));
+            ui.painter().rect_stroke(rect, 10.0, glow, egui::StrokeKind::Outside);
+        }
+        ui.painter().galley(rect.min + egui::vec2(8.0, 4.0), galley, ink.gamma_multiply((alpha + 0.2).min(1.0)));
     }
 
     /// 본문 `line`번째 줄의 이미지 크기를 원문에 적는다 (`None`이면 크기 표시를 지운다).
@@ -2814,6 +2962,16 @@ impl Viewer {
                     ui.colored_label(egui::Color32::from_rgb(0xd0, 0x5a, 0x40), e);
                 }
             }
+            ui.add_space(10.0);
+            ui.checkbox(&mut self.follow_cursor, tr("편집 위치를 미리보기가 따라가기", "Preview follows the cursor while editing"));
+            ui.label(
+                egui::RichText::new(tr(
+                    "편집 화면에서 커서를 옮기면 미리보기가 그 부분을 보여 줍니다. 미리보기 오른쪽 위의 표시를 눌러도 켜고 끌 수 있습니다.",
+                    "In the edit screen, moving the cursor brings that part into view in the preview. The badge at the top right of the preview toggles it too.",
+                ))
+                .weak()
+                .small(),
+            );
             ui.add_space(10.0);
             if ui.button(tr("닫기", "Close")).clicked() {
                 close = true;
@@ -3137,6 +3295,7 @@ impl eframe::App for Viewer {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string("theme", if self.dark { "dark".into() } else { "light".into() });
         storage.set_string("split", self.split.to_string());
+        storage.set_string("follow_cursor", if self.follow_cursor { "on" } else { "off" }.into());
         storage.set_string("outside_image", self.outside_image.key().into());
         storage.set_string("image_folder", self.image_folder.clone());
         storage.set_string("lang", self.lang_choice.key().into());

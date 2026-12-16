@@ -9,6 +9,8 @@ repository = "https://github.com/HappNJLand/Markdown-Editor"
 [dependencies]
 eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "persistence", "accesskit", "clipboard"] }
 egui_commonmark = "0.27.0"
+# 미리보기 블록의 화면 위치 기록을 읽는다 (egui_commonmark가 쓰는 것과 같은 크레이트)
+egui_commonmark_backend = "0.27.0"
 egui_extras = { version = "0.38.0", features = ["file", "http", "image", "svg", "svg_text", "svg_images"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 rfd = "0.18.0"

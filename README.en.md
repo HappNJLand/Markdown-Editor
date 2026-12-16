@@ -10,6 +10,7 @@ It runs as a single `mdedit.exe` in its own window. It does not use a browser or
 ## Features
 
 - **View and edit.** Documents open rendered. `Ctrl+E` switches to the source with a live preview beside it, and the divider between them can be dragged.
+- **Preview follows the cursor.** Moving the cursor in the editor brings that part into view in the preview. If it is already visible nothing moves; otherwise it is scrolled to about the middle. While this is on, a `Follow` badge sits at the top right of the preview and lights up when the preview moves. Click the badge or use `Settings` to turn it off.
 - **Links between documents.** Click a link to follow it and use `Alt+←` / `Alt+→` to go back and forward. `Ctrl+K`, or typing `[[`, opens a search by file name or title and inserts a relative link.
 - **Find and replace.** `Ctrl+F` finds in the current document, highlights every match, and `Enter` / `Shift+Enter` step through them. `Ctrl+H` opens the replace row (from view mode it switches to edit mode). Set the scope to `Whole folder`, or press `Ctrl+Shift+F`, to search every document in the open folder; matches are listed per document in a results panel at the bottom, and clicking one opens that document at the match. Replace only applies to the open document.
 - **Documents that do not exist yet.** Links to missing documents are listed at the top of the page. Clicking such a link offers to create the document in that place.

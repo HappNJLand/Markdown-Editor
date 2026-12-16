@@ -5,6 +5,7 @@
 //!   MDEDIT_STATE=view|edit|type|picker|newdoc|missing|import|confirm|conflict|imgdialog|settings|...
 //!   MDEDIT_WAIT_MS=<찍기 전에 기다릴 시간> (웹 이미지처럼 늦게 뜨는 것용)
 //! 키 입력 점검(breakkeys)은 실제 입력과 같은 순서로 이벤트를 넣는다. MDEDIT_WAIT_MS=6000 정도로 끝까지 돌 시간을 준다.
+//! 따라가기 점검(follow)은 커서를 옮겨 미리보기가 따라오는지 본다. MDEDIT_WAIT_MS=12000 정도를 준다.
 //! 스크롤 점검(scrolltop)은 휠 이벤트를 넣는다. MDEDIT_WAIT_MS=9000 정도를 준다.
 //! 찾기 점검(findflows)과 찾기 화면(find-view, find-edit, find-none, find-folder)도 있다.
 //! 동작 점검(flows, imgflows)은 MDEDIT_REPORT=<결과 파일>에 적는다. 예시 프로젝트(examples/ko)의 복사본에서만 돌릴 것.
@@ -785,6 +786,105 @@ impl Viewer {
         }
     }
 
+    /// 편집 칸의 커서 줄을 미리보기가 따라가는지 본다 (MDEDIT_STATE=follow).
+    /// 블록 종류마다 커서를 옮기고, 그 줄에 해당하는 미리보기 범위가 화면 안에 들어왔는지 본다.
+    fn follow_script(&mut self, raw: &mut egui::RawInput) {
+        static OUT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        // 지난 단계에 커서를 둔 곳: (이름, 줄, 본문 맨 위부터 잰 미리보기 위치)
+        static SEEN: std::sync::Mutex<Vec<(&str, usize, f32)>> = std::sync::Mutex::new(Vec::new());
+        static KEPT: AtomicU32 = AtomicU32::new(0);
+        const LONG: &str = "wiki/reference/formatting.md";
+        // 멀리 오가도록 순서를 섞었다: (이름, 그 줄에 있는 글)
+        const PROBES: [(&str, &str); 8] = [
+            ("image", "<img src="),
+            ("title", "# 서식 모음"),
+            ("code", "println!"),
+            ("paragraph", "문단을 나누지 않고"),
+            ("table", "| 세로 | 200 |"),
+            ("list", "- [x] 끝낸 일"),
+            ("pending", "> 미정:"),
+            ("heading", "## 글자"),
+        ];
+        let frame = FRAME.load(Ordering::Relaxed);
+        if frame < 8 {
+            return;
+        }
+        raw.focused = true;
+        // 스크롤은 여러 프레임에 걸쳐 움직이므로 단계 사이를 넉넉히 둔다
+        if (frame - 8) % 30 != 0 {
+            return;
+        }
+        let check = |name: &str, ok: bool, detail: String| OUT.lock().unwrap().push(format!("{} {name}: {detail}", if ok { "OK  " } else { "FAIL" }));
+        let step = ((frame - 8) / 30) as usize;
+        // 커서를 `pat`이 있는 줄의 처음으로 옮긴다. 돌려주는 값은 그 줄 번호.
+        let goto = |v: &mut Viewer, pat: &str| -> usize {
+            let at = v.buffer.find(pat).map_or(0, |b| v.buffer[..b].rfind('\n').map_or(0, |n| n + 1));
+            v.set_cursor = Some(v.buffer[..at].chars().count());
+            v.buffer[..at].matches('\n').count()
+        };
+        let visible = |v: &Viewer| v.follow_view.is_some_and(|f| f[0] >= f[2] - 1.0 && f[1] <= f[3] + 1.0);
+        match step {
+            0 => {
+                self.follow_cursor = true;
+                self.show_doc(LONG.into());
+                self.start_edit();
+            }
+            // 편집 모드에 들어가면 커서가 글 끝에 있어도 미리보기는 맨 위에 그대로 있다
+            1 => {
+                check("no-jump-on-open", self.pane_scroll[1] == 0.0, format!("{:?} {:?}", self.pane_scroll, self.follow_line));
+                let line = goto(self, PROBES[0].1);
+                SEEN.lock().unwrap().push((PROBES[0].0, line, 0.0));
+            }
+            n if n <= PROBES.len() + 1 => {
+                // 지난 단계에 옮긴 커서를 미리보기가 따라왔는가
+                let (name, line) = SEEN.lock().unwrap().last().map(|s| (s.0, s.1)).unwrap();
+                let view = self.follow_view;
+                check(&format!("follows-{name}"), self.follow_line == Some(line) && visible(self), format!("line={line} view={view:?} scroll={}", self.pane_scroll[1]));
+                if let (Some(v), Some(last)) = (view, SEEN.lock().unwrap().last_mut()) {
+                    last.2 = v[0];
+                }
+                if let Some(p) = PROBES.get(n - 1) {
+                    let line = goto(self, p.1);
+                    SEEN.lock().unwrap().push((p.0, line, 0.0));
+                } else {
+                    // 다 돌았다. 줄 순서와 미리보기 위치 순서가 같은가 (엉뚱한 블록을 가리키지 않는가)
+                    let mut seen = SEEN.lock().unwrap().clone();
+                    seen.sort_by_key(|s| s.1);
+                    let ordered = seen.len() == PROBES.len() && seen.windows(2).all(|w| w[0].2 < w[1].2);
+                    check("order", ordered, format!("{seen:?}"));
+                    // 머리말 줄에 커서를 두면 맨 위로
+                    self.set_cursor = Some(0);
+                }
+            }
+            n if n == PROBES.len() + 2 => {
+                check("frontmatter-top", self.pane_scroll[1] == 0.0, format!("{:?}", self.pane_scroll));
+                // 켜 둔 채로 아래로 보낸 뒤
+                goto(self, PROBES[0].1);
+            }
+            n if n == PROBES.len() + 3 => {
+                check("moved-down", self.pane_scroll[1] > 1.0, format!("{:?}", self.pane_scroll));
+                KEPT.store(self.pane_scroll[1].to_bits(), Ordering::Relaxed);
+                // 끄고 커서를 위로 옮기면 미리보기는 그대로 있다
+                self.follow_cursor = false;
+                goto(self, PROBES[1].1);
+            }
+            n if n == PROBES.len() + 4 => {
+                let kept = f32::from_bits(KEPT.load(Ordering::Relaxed));
+                check("off-stays", self.follow_view.is_none() && self.pane_scroll[1] == kept, format!("{:?} {kept}", self.pane_scroll));
+                // 다시 켜고 커서를 옮기면 따라온다
+                self.follow_cursor = true;
+                goto(self, PROBES[7].1);
+            }
+            n if n == PROBES.len() + 5 => {
+                check("on-again", visible(self), format!("{:?}", self.follow_view));
+                if let Ok(p) = std::env::var("MDEDIT_REPORT") {
+                    let _ = std::fs::write(p, OUT.lock().unwrap().join("\n") + "\n");
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// 문서를 열면 편집 칸과 미리보기가 맨 위에서 시작하는지 본다 (MDEDIT_STATE=scrolltop).
     /// 휠 이벤트로 두 칸을 내린 뒤 문서를 열어 본다. 같은 문서에서 보기와 편집을 오갈 때는 위치가 남아야 한다.
     fn scroll_script(&mut self, raw: &mut egui::RawInput) {
@@ -877,6 +977,10 @@ impl Viewer {
             }
             Ok("scrolltop") => {
                 self.scroll_script(raw);
+                return;
+            }
+            Ok("follow") => {
+                self.follow_script(raw);
                 return;
             }
             // 편집 영역의 글을 모두 선택해 복사한다. 밖에서 Windows 클립보드를 읽어 같은지 본다.
