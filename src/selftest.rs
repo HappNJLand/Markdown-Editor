@@ -7,6 +7,7 @@
 //! 키 입력 점검(breakkeys)은 실제 입력과 같은 순서로 이벤트를 넣는다. MDEDIT_WAIT_MS=6000 정도로 끝까지 돌 시간을 준다.
 //! 따라가기 점검(follow)은 커서를 옮겨 미리보기가 따라오는지 본다. MDEDIT_WAIT_MS=12000 정도를 준다.
 //! 스크롤 점검(scrolltop)은 휠 이벤트를 넣는다. MDEDIT_WAIT_MS=9000 정도를 준다.
+//! 위치 맞춤 점검(modesync)은 보기와 편집을 오가며 보던 줄이 맞는지 본다. MDEDIT_WAIT_MS=9000 정도를 준다.
 //! 찾기 점검(findflows)과 찾기 화면(find-view, find-edit, find-none, find-folder)도 있다.
 //! 동작 점검(flows, imgflows)은 MDEDIT_REPORT=<결과 파일>에 적는다. 예시 프로젝트(examples/ko)의 복사본에서만 돌릴 것.
 use crate::{Action, DeleteForm, ImageForm, ImportForm, OutsideImage, TreeCmd, Viewer};
@@ -889,7 +890,6 @@ impl Viewer {
     /// 휠 이벤트로 두 칸을 내린 뒤 문서를 열어 본다. 같은 문서에서 보기와 편집을 오갈 때는 위치가 남아야 한다.
     fn scroll_script(&mut self, raw: &mut egui::RawInput) {
         static OUT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        static KEPT: AtomicU32 = AtomicU32::new(0);
         const LONG: &str = "wiki/reference/formatting.md";
         const SHORT: &str = "wiki/places/jeju/hallasan.md";
         let frame = FRAME.load(Ordering::Relaxed);
@@ -945,16 +945,94 @@ impl Viewer {
                 check("top-after-switch", self.editing && y[1] == 0.0, format!("{y:?}"));
                 wheel(width - 200.0);
             }
-            // 같은 문서에서 보기와 편집을 오가면 미리보기 위치가 남는다
             8 => {
                 check("scrolled-short", y[1] > 1.0, format!("{y:?}"));
-                KEPT.store(y[1].to_bits(), Ordering::Relaxed);
-                self.editing = false;
+                if let Ok(p) = std::env::var("MDEDIT_REPORT") {
+                    let _ = std::fs::write(p, OUT.lock().unwrap().join("\n") + "\n");
+                }
             }
-            9 => self.start_edit(),
+            _ => {}
+        }
+    }
+
+    /// 보기와 편집을 오갈 때 보던 줄이 맞는지 점검한다 (MDEDIT_STATE=modesync).
+    fn mode_sync_script(&mut self, raw: &mut egui::RawInput) {
+        static OUT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        static KEPT: AtomicU32 = AtomicU32::new(0);
+        const LONG: &str = "wiki/reference/formatting.md";
+        let frame = FRAME.load(Ordering::Relaxed);
+        if frame < 8 {
+            return;
+        }
+        raw.focused = true;
+        // 휠 스크롤은 여러 프레임에 걸쳐 움직이므로 단계 사이를 넉넉히 둔다
+        if (frame - 8) % 30 != 0 {
+            return;
+        }
+        let check = |name: &str, ok: bool, detail: String| OUT.lock().unwrap().push(format!("{} {name}: {detail}", if ok { "OK  " } else { "FAIL" }));
+        let width = raw.screen_rect.map_or(1400.0, |r| r.width());
+        let mut wheel = |x: f32| {
+            raw.events.push(egui::Event::PointerMoved(egui::pos2(x, 400.0)));
+            raw.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -120.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            });
+        };
+        let near = |a: Option<usize>, b: usize, tol: usize| a.is_some_and(|a| a.abs_diff(b) <= tol);
+        let (body, edit, y) = (self.body_line, self.edit_line, self.pane_scroll);
+        let cursor_line = self.cursor.map(|(p, _)| self.buffer.chars().take(p).filter(|&c| c == '\n').count());
+        let kept = KEPT.load(Ordering::Relaxed) as usize;
+        match (frame - 8) / 30 {
+            0 => {
+                self.show_doc(LONG.into());
+                // 어떤 창 크기에서도 화면보다 훨씬 길게 만든다 (파일은 건드리지 않는다)
+                self.source = self.source.repeat(4);
+                self.render_source();
+            }
+            // 맨 위에서 들어가면 맨 위 그대로
+            1 => {
+                check("view-top", !self.editing && body == Some(0), format!("{body:?}"));
+                self.start_edit();
+            }
+            2 => {
+                check("top-stays-top", self.editing && edit == Some(0) && y[0] < 1.0 && y[1] < 1.0, format!("{edit:?} {y:?}"));
+                self.perform(Action::ExitEdit);
+            }
+            3 => {
+                check("view-top-after-exit", !self.editing && body == Some(0), format!("{body:?}"));
+                wheel(width * 0.6);
+            }
+            4 | 5 => wheel(width * 0.6),
+            // 보기 화면을 내린 뒤 편집으로
+            6 => {
+                let v = body.unwrap_or(0);
+                check("view-scrolled", v > 5, format!("{body:?}"));
+                KEPT.store(v as u32, Ordering::Relaxed);
+                self.start_edit();
+            }
+            7 => {
+                check("editor-at-view-line", self.editing && near(edit, kept, 1), format!("{edit:?} want {kept}"));
+                check("preview-at-view-line", near(body, kept, 2), format!("{body:?} want {kept}"));
+                check("cursor-at-view-line", cursor_line == Some(kept), format!("{cursor_line:?} want {kept}"));
+                wheel(width / 3.0);
+            }
+            8 => wheel(width / 3.0),
+            // 편집 칸을 내린 뒤 보기로
+            9 => {
+                let e = edit.unwrap_or(0);
+                check("editor-scrolled", e > kept + 3, format!("{edit:?} from {kept}"));
+                KEPT.store(e as u32, Ordering::Relaxed);
+                self.perform(Action::ExitEdit);
+            }
             10 => {
-                let kept = f32::from_bits(KEPT.load(Ordering::Relaxed));
-                check("kept-on-toggle", self.editing && (y[1] - kept).abs() < 0.5, format!("{y:?} {kept}"));
+                check("view-at-edit-line", !self.editing && near(body, kept, 2), format!("{body:?} want {kept}"));
+                self.start_edit();
+            }
+            11 => {
+                check("round-trip", self.editing && near(edit, kept, 2), format!("{edit:?} want {kept}"));
                 if let Ok(p) = std::env::var("MDEDIT_REPORT") {
                     let _ = std::fs::write(p, OUT.lock().unwrap().join("\n") + "\n");
                 }
@@ -981,6 +1059,10 @@ impl Viewer {
             }
             Ok("follow") => {
                 self.follow_script(raw);
+                return;
+            }
+            Ok("modesync") => {
+                self.mode_sync_script(raw);
                 return;
             }
             // 편집 영역의 글을 모두 선택해 복사한다. 밖에서 Windows 클립보드를 읽어 같은지 본다.

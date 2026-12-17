@@ -213,6 +213,16 @@ pub fn interpolate_y(anchors: &[(usize, f32)], offset: usize) -> f32 {
     }
 }
 
+/// `interpolate_y`의 반대: 화면 세로 위치 `y`에 그려진 원문 위치를 어림한다.
+pub fn interpolate_offset(anchors: &[(usize, f32)], y: f32) -> usize {
+    let i = anchors.iter().position(|&(_, ay)| ay > y).unwrap_or(anchors.len());
+    match (i.checked_sub(1).and_then(|j| anchors.get(j)), anchors.get(i)) {
+        (Some(&(a, ya)), Some(&(b, yb))) if yb > ya => a + (b.saturating_sub(a) as f32 * (y - ya) / (yb - ya)) as usize,
+        (Some(&(o, _)), _) | (None, Some(&(o, _))) => o,
+        (None, None) => 0,
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Segment {
     /// 보통 마크다운
@@ -1168,6 +1178,13 @@ mod tests {
         assert_eq!(interpolate_y(&anchors, 30), 50.0);
         assert_eq!(interpolate_y(&anchors, 99), 70.0);
         assert_eq!(interpolate_y(&[], 3), 0.0);
+        // 반대 방향: 화면 위치에서 원문 위치
+        assert_eq!(interpolate_offset(&anchors, -5.0), 0);
+        assert_eq!(interpolate_offset(&anchors, 10.0), 5);
+        assert_eq!(interpolate_offset(&anchors, 35.0), 20);
+        assert_eq!(interpolate_offset(&anchors, 60.0), 35);
+        assert_eq!(interpolate_offset(&anchors, 999.0), 40);
+        assert_eq!(interpolate_offset(&[], 3.0), 0);
         // 같은 위치의 기준점이 겹치면 뒤의 값
         assert_eq!(interpolate_y(&[(0, 4.0), (0, 9.0), (8, 17.0)], 0), 9.0);
     }

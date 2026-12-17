@@ -64,6 +64,8 @@ const SPLIT_HANDLE: f32 = 8.0;
 const FOLLOW_LINE: f32 = 28.0;
 /// 미리보기를 옮긴 뒤 '따라가기' 표시가 밝아져 있는 시간(초)
 const FOLLOW_FLASH: f32 = 0.9;
+/// 화면 맨 위에 보이는 줄을 잴 때 위 가장자리에서 이만큼 안쪽을 본다
+const SYNC_PROBE: f32 = 10.0;
 /// 끌어서 줄일 수 있는 이미지의 최소 폭
 const MIN_IMAGE: f32 = 40.0;
 /// svg를 그릴 때 한 변의 최대 픽셀 수
@@ -404,6 +406,12 @@ struct Viewer {
     preview_to_top: bool,
     /// 편집 칸과 미리보기의 세로 스크롤 위치 (점검에서 읽는다)
     pane_scroll: [f32; 2],
+    /// 화면 맨 위에 보이는 원문 줄: 본문(보기 화면이나 미리보기)과 편집 칸
+    body_line: Option<usize>,
+    edit_line: Option<usize>,
+    /// 보기와 편집을 오갈 때 맨 위에 맞출 줄: 편집 칸, 본문(줄, 남은 프레임 수)
+    sync_editor: Option<usize>,
+    sync_body: Option<(usize, u8)>,
     /// 편집 칸의 커서 줄에 맞춰 미리보기를 옮긴다 (설정)
     follow_cursor: bool,
     /// 지난 프레임에 커서가 있던 줄(문서 전체 기준). 문서를 열거나 편집을 시작하면 비운다:
@@ -511,6 +519,10 @@ impl Viewer {
             editor_to_top: true,
             preview_to_top: true,
             pane_scroll: [0.0; 2],
+            body_line: None,
+            edit_line: None,
+            sync_editor: None,
+            sync_body: None,
             follow_cursor,
             follow_line: None,
             follow_pending: false,
@@ -552,6 +564,9 @@ impl Viewer {
                 self.conflict = false;
                 self.buffer.clear();
                 self.render_source();
+                // 편집 칸에서 보던 줄을 보기 화면 맨 위에 맞춘다
+                self.sync_editor = None;
+                self.sync_body = self.edit_line.map(|line| (line, 2));
             }
             Action::CloseFolder => self.close_folder(),
             Action::Close => self.allow_close = true,
@@ -677,6 +692,10 @@ impl Viewer {
         self.editor_to_top = true;
         self.preview_to_top = true;
         self.follow_line = None;
+        self.body_line = None;
+        self.edit_line = None;
+        self.sync_editor = None;
+        self.sync_body = None;
         self.notice = None;
         self.check_edit_after_nav();
     }
@@ -783,6 +802,11 @@ impl Viewer {
     fn start_edit(&mut self) {
         if self.current.is_none() || self.error.is_some() {
             return;
+        }
+        // 보기 화면에서 보던 줄을 편집 칸과 미리보기 맨 위에 맞춘다
+        if let Some(line) = self.body_line.filter(|_| !self.editing) {
+            self.sync_editor = Some(line);
+            self.sync_body = Some((line, 2));
         }
         self.editing = true;
         self.conflict = false;
@@ -2401,6 +2425,31 @@ impl Viewer {
                 }
                 self.follow_line = Some(line);
             }
+            // 보기 화면에서 들어왔으면 보던 줄을 맨 위에 맞춘다. 평소에는 맨 위에 보이는 줄을 적어 둔다.
+            let origin = out.galley_pos.to_vec2();
+            let view = ui.clip_rect();
+            if let Some(line) = self.sync_editor.take().filter(|_| !self.find.reveal) {
+                let at = self.buffer[..doc::line_start(&self.buffer, line)].chars().count();
+                let row = out.galley.pos_from_cursor(egui::text::CCursor::new(at)).translate(origin);
+                // 첫 줄이면 위 여백까지 다 보이게 맨 위로
+                let target = if line == 0 { row.translate(egui::vec2(0.0, -40.0)) } else { row };
+                ui.scroll_to_rect_animation(target, Some(egui::Align::TOP), egui::style::ScrollAnimation::none());
+                // 커서가 맞춘 화면 밖에 있으면 맨 윗줄로 옮긴다 (그대로 두면 글자를 치는 순간 예전 자리로 화면이 튄다)
+                let seen = self.cursor.filter(|_| out.cursor_range.is_some()).is_some_and(|(p, _)| {
+                    let y = out.galley.pos_from_cursor(egui::text::CCursor::new(p)).translate(origin).top();
+                    y >= row.top() && y + row.height() <= row.top() + view.height()
+                });
+                if !seen {
+                    self.set_cursor = Some(at);
+                    self.cursor = Some((at, at));
+                    self.follow_line = Some(line);
+                }
+                self.edit_line = Some(line);
+                ui.ctx().request_repaint();
+            } else {
+                let top = out.galley.cursor_from_pos(egui::vec2(0.0, (view.top() + SYNC_PROBE - out.galley_pos.y).max(0.0)));
+                self.edit_line = Some(self.buffer.chars().take(usize::from(top.index)).filter(|&c| c == '\n').count());
+            }
             // Ctrl+Enter 줄바꿈은 편집 영역이 이번 입력을 반영한 뒤의 커서에 넣는다.
             // 한글을 조합하는 중에 누르면 글자 확정과 키가 함께 들어와, 키를 받은 자리에서 넣으면 마지막 글자 앞에 들어간다.
             if self.pending_break && !self.composing {
@@ -2563,6 +2612,7 @@ impl Viewer {
         }
         self.segments = segments;
         self.follow_preview(ui, content_top, &spans);
+        self.sync_body_view(ui, content_top, &spans);
         if let Some((line, width)) = self.resized.take() {
             self.apply_resize(line, width);
         }
@@ -2601,14 +2651,60 @@ impl Viewer {
             // 이미지는 위쪽이 보이면 된다
             Some(Segment::Image(_)) | None => return (top, bottom.min(top + 4.0 * FOLLOW_LINE)),
         };
+        let anchors = self.anchors(i, viewer_top, bottom, len);
+        let y = doc::interpolate_y(&anchors, offset).clamp(top, bottom.max(top));
+        (y, (y + FOLLOW_LINE).min(bottom.max(y)))
+    }
+
+    /// 조각 `i`의 (원문 위치, 화면 세로 위치) 기준점
+    fn anchors(&mut self, i: usize, viewer_top: f32, bottom: f32, len: usize) -> Vec<(usize, f32)> {
         let mut anchors = vec![(0, viewer_top)];
         for sp in &viewer_cache(&mut self.cache, &segment_id(i)).split_points {
             anchors.push((sp.src_span.start, viewer_top + sp.vstart.y));
             anchors.push((sp.src_span.end, viewer_top + sp.vend.y));
         }
         anchors.push((len, bottom));
-        let y = doc::interpolate_y(&anchors, offset).clamp(top, bottom.max(top));
-        (y, (y + FOLLOW_LINE).min(bottom.max(y)))
+        anchors
+    }
+
+    /// `cursor_span`의 반대: 화면 세로 위치 `y`에 그려진 곳의 원문 줄 (블록 단위로 어림한다).
+    fn line_at(&mut self, y: f32, spans: &[[f32; 3]]) -> usize {
+        // 첫 조각보다 위(머리말 표 등)면 문서의 첫 줄
+        let Some(i) = spans.partition_point(|s| s[0] <= y).checked_sub(1) else { return 0 };
+        let [_, viewer_top, bottom] = spans[i];
+        let line0 = self.body_line0 + self.seg_lines.get(i).copied().unwrap_or(0);
+        let len = match self.segments.get(i) {
+            Some(Segment::Normal(md) | Segment::Pending(md) | Segment::Table(md, _)) => md.len(),
+            Some(Segment::Image(_)) | None => return line0,
+        };
+        let anchors = self.anchors(i, viewer_top, bottom, len);
+        let offset = doc::interpolate_offset(&anchors, y).min(len);
+        match self.segments.get(i) {
+            Some(Segment::Normal(md) | Segment::Pending(md) | Segment::Table(md, _)) => line0 + md.as_bytes()[..offset].iter().filter(|&&b| b == b'\n').count(),
+            _ => line0,
+        }
+    }
+
+    /// 보기와 편집을 오갈 때 본문(보기 화면이나 미리보기)을 보던 줄에 맞춘다.
+    /// 평소에는 지금 맨 위에 보이는 줄을 적어 둔다.
+    fn sync_body_view(&mut self, ui: &egui::Ui, content_top: f32, spans: &[[f32; 3]]) {
+        let Some((line, left)) = self.sync_body.take() else {
+            self.body_line = Some(self.line_at(ui.clip_rect().top() + SYNC_PROBE, spans));
+            return;
+        };
+        let (mut y, _) = self.cursor_span(line, content_top, spans);
+        // 문서의 처음이면 위 여백까지 다 보이게 맨 위로
+        if y - content_top < 1.0 {
+            y -= 60.0;
+        }
+        let target = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), y..=y + FOLLOW_LINE);
+        ui.scroll_to_rect_animation(target, Some(egui::Align::TOP), egui::style::ScrollAnimation::none());
+        // 표 같은 것은 한 프레임 뒤에 자리가 잡히므로 한 번 더 맞춘다
+        if left > 1 {
+            self.sync_body = Some((line, left - 1));
+        }
+        self.body_line = Some(line);
+        ui.ctx().request_repaint();
     }
 
     /// 미리보기 오른쪽 위의 '따라가기' 표시. 켜져 있으면 반투명하게 떠 있다가 미리보기를 옮기는 순간 밝아진다.
