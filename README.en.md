@@ -11,7 +11,7 @@ It runs as a single `mdedit.exe` in its own window. It does not use a browser or
 
 - **View and edit.** Documents open rendered. `Ctrl+E` switches to the source with a live preview beside it, and the divider between them can be dragged. Switching between view and edit keeps your place: the part you were looking at comes to the top.
 - **Preview follows the cursor.** Moving the cursor in the editor brings that part into view in the preview. If it is already visible nothing moves; otherwise it is scrolled to about the middle. While this is on, a `Follow` badge sits at the top right of the preview and lights up when the preview moves. Click the badge or use `Settings` to turn it off.
-- **Links between documents.** Click a link to follow it and use `Alt+←` / `Alt+→` to go back and forward. `Ctrl+K`, or typing `[[`, opens a search by file name or title and inserts a relative link.
+- **Links between documents.** Click a link to follow it and use `Alt+←` / `Alt+→` to go back and forward. `Ctrl+K`, or typing `[[`, opens a search by file name or title and inserts a relative link. Web links open in the default browser.
 - **Find and replace.** `Ctrl+F` finds in the current document, highlights every match, and `Enter` / `Shift+Enter` step through them. `Ctrl+H` opens the replace row (from view mode it switches to edit mode). Set the scope to `Whole folder`, or press `Ctrl+Shift+F`, to search every document in the open folder; matches are listed per document in a results panel at the bottom, and clicking one opens that document at the match. Replace only applies to the open document.
 - **Documents that do not exist yet.** Links to missing documents are listed at the top of the page. Clicking such a link offers to create the document in that place.
 - **Images.** Local and web images (png, jpg, gif, webp, bmp, svg) are shown in the page. An svg is drawn as a still picture and stays sharp at any size. Drop image files onto the window or use `File → Insert image`. For an image outside the project folder the editor asks whether to copy it in or link to the original path, and it can remember the answer.
@@ -100,6 +100,7 @@ Light and dark are switched with the button at the top right of the window.
 - Windows only. It has been used on Windows 11.
 - Markdown has no syntax for image size, so a sized image is written as an HTML `<img>` tag. The older `![alt|300](path)` notation is still read, and becomes `<img>` when you resize that image again.
 - Only an image that is alone on its line can be resized.
+- Only `http`, `https` and `mailto` links are opened outside the editor. Other kinds of addresses are not opened.
 - Keeping your place between view and edit also works block by block.
 - The preview follows the cursor block by block (headings, paragraphs). Inside a long list or table it goes to an approximate position.
 - A quote block that starts with `미정` (Korean for "undecided") is highlighted. This comes from the notes the editor was first written for.

@@ -223,6 +223,35 @@ pub fn interpolate_offset(anchors: &[(usize, f32)], y: f32) -> usize {
     }
 }
 
+/// 브라우저나 메일 프로그램에 넘겨도 되는 주소인지 (`http`, `https`, `mailto`만).
+/// 문서에 적힌 다른 종류의 주소(`file:` 등)가 프로그램을 실행시키지 못하게 여기서 거른다.
+pub fn is_web_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let known = ["http://", "https://", "mailto:"].iter().any(|p| lower.len() > p.len() && lower.starts_with(p));
+    known && !lower.chars().any(|c| c.is_control())
+}
+
+/// 웹 주소를 Windows의 기본 프로그램(브라우저, 메일)으로 연다. 열었으면 `true`.
+#[cfg(windows)]
+pub fn open_web_url(url: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    if !is_web_url(url) {
+        return false;
+    }
+    let wide = |s: &str| -> Vec<u16> { std::ffi::OsStr::new(s).encode_wide().chain([0]).collect() };
+    let (verb, file) = (wide("open"), wide(url.trim()));
+    let code = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    // 32보다 크면 성공이다
+    code as usize > 32
+}
+
+#[cfg(not(windows))]
+pub fn open_web_url(_url: &str) -> bool {
+    false
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Segment {
     /// 보통 마크다운
@@ -1185,6 +1214,20 @@ mod tests {
         assert_eq!(interpolate_offset(&anchors, 60.0), 35);
         assert_eq!(interpolate_offset(&anchors, 999.0), 40);
         assert_eq!(interpolate_offset(&[], 3.0), 0);
+    }
+
+    #[test]
+    fn only_web_addresses_go_to_the_browser() {
+        assert!(is_web_url("https://commonmark.org"));
+        assert!(is_web_url("  HTTP://example.com/a?b=c#d "));
+        assert!(is_web_url("mailto:someone@example.com"));
+        assert!(!is_web_url("https://"));
+        assert!(!is_web_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_web_url("C:/Windows/System32/calc.exe"));
+        assert!(!is_web_url("javascript:alert(1)"));
+        assert!(!is_web_url("ms-settings:display"));
+        assert!(!is_web_url("https://example.com/\u{0}x"));
+        assert!(!is_web_url("notes/other.md"));
         // 같은 위치의 기준점이 겹치면 뒤의 값
         assert_eq!(interpolate_y(&[(0, 4.0), (0, 9.0), (8, 17.0)], 0), 9.0);
     }

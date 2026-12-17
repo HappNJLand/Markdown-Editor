@@ -955,7 +955,7 @@ impl Viewer {
         }
     }
 
-    /// 보기와 편집을 오갈 때 보던 줄이 맞는지 점검한다 (MDEDIT_STATE=modesync).
+    /// 보기와 편집을 오갈 때 보던 줄이 맞는지 점검한다 (MDEDIT_STATE=modesync). 웹 주소를 여는 판정도 본다.
     fn mode_sync_script(&mut self, raw: &mut egui::RawInput) {
         static OUT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
         static KEPT: AtomicU32 = AtomicU32::new(0);
@@ -1033,6 +1033,12 @@ impl Viewer {
             }
             11 => {
                 check("round-trip", self.editing && near(edit, kept, 2), format!("{edit:?} want {kept}"));
+                // 웹 주소만 브라우저로 넘긴다 (점검 중에는 실제로 띄우지 않는다)
+                self.web_opened = None;
+                self.open_web("file:///C:/Windows/System32/calc.exe");
+                check("other-address-not-opened", self.web_opened.is_none() && self.notice.as_ref().is_some_and(|n| n.1), format!("{:?}", self.web_opened));
+                self.open_web("https://commonmark.org");
+                check("web-address-opened", self.web_opened.as_deref() == Some("https://commonmark.org"), format!("{:?}", self.web_opened));
                 if let Ok(p) = std::env::var("MDEDIT_REPORT") {
                     let _ = std::fs::write(p, OUT.lock().unwrap().join("\n") + "\n");
                 }

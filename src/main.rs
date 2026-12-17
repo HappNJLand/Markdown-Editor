@@ -412,6 +412,8 @@ struct Viewer {
     /// 보기와 편집을 오갈 때 맨 위에 맞출 줄: 편집 칸, 본문(줄, 남은 프레임 수)
     sync_editor: Option<usize>,
     sync_body: Option<(usize, u8)>,
+    /// 마지막으로 브라우저에 넘긴 주소 (점검용)
+    web_opened: Option<String>,
     /// 편집 칸의 커서 줄에 맞춰 미리보기를 옮긴다 (설정)
     follow_cursor: bool,
     /// 지난 프레임에 커서가 있던 줄(문서 전체 기준). 문서를 열거나 편집을 시작하면 비운다:
@@ -523,6 +525,7 @@ impl Viewer {
             edit_line: None,
             sync_editor: None,
             sync_body: None,
+            web_opened: None,
             follow_cursor,
             follow_line: None,
             follow_pending: false,
@@ -1744,10 +1747,14 @@ impl Viewer {
     fn intercept_links(&mut self, ctx: &egui::Context) {
         let Some(cur) = self.current.clone() else { return };
         let mut target = None;
+        let mut web = None;
         ctx.output_mut(|o| {
             o.commands.retain(|c| match c {
                 egui::OutputCommand::OpenUrl(u) => match doc::resolve_link(&cur, &u.url) {
-                    Link::External => true,
+                    Link::External => {
+                        web = Some(u.url.clone());
+                        false
+                    }
                     Link::Doc(p) => {
                         target = Some(p);
                         false
@@ -1757,6 +1764,9 @@ impl Viewer {
                 _ => true,
             })
         });
+        if let Some(url) = web {
+            self.open_web(&url);
+        }
         if let Some(p) = target {
             if self.files.contains(&p) {
                 self.request(Action::Navigate(p));
@@ -1764,6 +1774,23 @@ impl Viewer {
                 let name = p.rsplit('/').next().unwrap_or(&p).to_string();
                 self.open_new_doc(doc::dir_of(&p), &name, Some(trf!("{}: {p}\n새로 만들까요?", "{}: {p}\nCreate it?", missing_label())));
             }
+        }
+    }
+
+    /// 웹 주소(`http`, `https`, `mailto`)를 기본 브라우저나 메일 프로그램으로 연다. 그 밖의 주소는 열지 않는다.
+    fn open_web(&mut self, url: &str) {
+        if !doc::is_web_url(url) {
+            self.notice = Some((trf!("열지 않는 종류의 주소입니다: {url}", "This kind of address is not opened: {url}"), true));
+            return;
+        }
+        self.web_opened = Some(url.to_string());
+        // 점검 중에는 브라우저를 띄우지 않는다
+        #[cfg(debug_assertions)]
+        if std::env::var_os("MDEDIT_SHOT").is_some() {
+            return;
+        }
+        if !doc::open_web_url(url) {
+            self.notice = Some((trf!("브라우저로 열지 못했습니다: {url}", "Could not open in the browser: {url}"), true));
         }
     }
 
