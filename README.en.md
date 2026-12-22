@@ -19,6 +19,7 @@ It runs as a single `mdedit.exe` in its own window. It does not use a browser or
 - **File list that works like Windows Explorer.** Click to select, double-click or click the arrow to expand, arrow keys to move, `F2` to rename in place, `Delete` to move to the Recycle Bin after a confirmation. Right-click for new document, new folder, rename, show in Explorer and delete.
 - **Templates.** A new document starts from the `_template.md` in its folder, if there is one, and `YYYY-MM-DD` in the template becomes today's date.
 - **Careful saving.** If a file changes on disk while you are editing it, the editor tells you and lets you choose between reloading and overwriting. It asks before discarding unsaved changes.
+- **Refresh.** The document and the file list are read again on their own when they change outside. `F5`, or the refresh button next to `→`, reads them right away and also picks up images replaced under the same name and folder-wide search results. Your place and unsaved text are kept.
 - **Front matter.** YAML front matter is shown as a small table above the document.
 - **Light and dark themes, English and Korean.** The interface follows the Windows display language at first (Korean if Windows is in Korean, English otherwise). Change it under `Settings`.
 
@@ -76,6 +77,7 @@ Start at `wiki/index.md`, then open `wiki/reference/formatting.md` and press `Ct
 | `Ctrl+Shift+F` | Find in the whole folder (`↑` `↓` to move in the results, `Enter` to open, `Esc` to close) |
 | `Ctrl+N` | New document |
 | `Ctrl+O` | Open file |
+| `F5` | Refresh (document, file list, images, folder-wide search results) |
 | `Alt+←` / `Alt+→` | Back / forward |
 | `↑` `↓` `←` `→`, `Home`, `End` | Move in the file list, collapse and expand folders |
 | `Enter` | Open the selected document, or expand or collapse the selected folder |

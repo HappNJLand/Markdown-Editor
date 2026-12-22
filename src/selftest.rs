@@ -8,6 +8,7 @@
 //! 따라가기 점검(follow)은 커서를 옮겨 미리보기가 따라오는지 본다. MDEDIT_WAIT_MS=12000 정도를 준다.
 //! 스크롤 점검(scrolltop)은 휠 이벤트를 넣는다. MDEDIT_WAIT_MS=9000 정도를 준다.
 //! 위치 맞춤 점검(modesync)은 보기와 편집을 오가며 보던 줄이 맞는지 본다. MDEDIT_WAIT_MS=9000 정도를 준다.
+//! 새로고침 점검(refresh)은 파일을 밖에서 바꾸고 F5를 누른다. MDEDIT_WAIT_MS=9000 정도를 준다.
 //! 찾기 점검(findflows)과 찾기 화면(find-view, find-edit, find-none, find-folder)도 있다.
 //! 동작 점검(flows, imgflows)은 MDEDIT_REPORT=<결과 파일>에 적는다. 예시 프로젝트(examples/ko)의 복사본에서만 돌릴 것.
 use crate::{Action, DeleteForm, ImageForm, ImportForm, OutsideImage, TreeCmd, Viewer};
@@ -1047,6 +1048,135 @@ impl Viewer {
         }
     }
 
+    /// 새로고침(F5)을 점검한다 (MDEDIT_STATE=refresh). 1초마다 하는 자동 확인은 멈춰 두고 F5만으로 바뀌는지 본다.
+    fn refresh_script(&mut self, raw: &mut egui::RawInput) {
+        static OUT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        // 새로고침 전의 (맨 위 줄, 미리보기 위치, 이미지 높이)
+        static KEPT: std::sync::Mutex<(usize, f32, f32)> = std::sync::Mutex::new((0, 0.0, 0.0));
+        const DOC: &str = "wiki/reference/formatting.md";
+        const NEW: &str = "wiki/tips/zz-new.md";
+        const GONE: &str = "wiki/places/jeju/udo.md";
+        const WORD: &str = "새로고침확인";
+        let frame = FRAME.load(Ordering::Relaxed);
+        if frame < 8 {
+            return;
+        }
+        raw.focused = true;
+        self.last_poll = std::time::Instant::now();
+        if (frame - 8) % 30 != 0 {
+            return;
+        }
+        let check = |name: &str, ok: bool, detail: String| OUT.lock().unwrap().push(format!("{} {name}: {detail}", if ok { "OK  " } else { "FAIL" }));
+        // 떼지 않고 다시 누르면 egui가 되풀이된 입력으로 본다
+        let f5 = |pressed: bool| egui::Event::Key { key: egui::Key::F5, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let append = |v: &Viewer, rel: &str, text: &str| {
+            let p = v.root.join(rel);
+            let old = std::fs::read_to_string(&p).unwrap_or_default();
+            // 수정 시각이 같은 값으로 남지 않게 조금 띄운다
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            std::fs::write(p, old + text).unwrap();
+        };
+        let image_h = |v: &Viewer| v.image_sizes.values().next().map_or(0.0, |s| s.y);
+        match (frame - 8) / 30 {
+            0 => {
+                self.show_doc(DOC.into());
+                self.open_dirs.insert("wiki/plans".into());
+            }
+            1 => {
+                let width = raw.screen_rect.map_or(1400.0, |r| r.width());
+                raw.events.push(egui::Event::PointerMoved(egui::pos2(width * 0.6, 400.0)));
+                raw.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -150.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            // 밖에서 문서를 고치고, 문서를 만들고 지우고, 같은 이름의 그림을 바꾼다
+            2 => {
+                *KEPT.lock().unwrap() = (self.body_line.unwrap_or(0), 0.0, image_h(self));
+                append(self, DOC, &format!("\n{WORD}\n"));
+                append(self, NEW, "# 새 문서\n");
+                std::fs::remove_file(self.root.join(GONE)).unwrap();
+                let square = image::RgbImage::from_pixel(300, 300, image::Rgb([0x2a, 0x9d, 0x4a]));
+                square.save(self.root.join("wiki/places/jeju/hallasan.png")).unwrap();
+            }
+            3 => {
+                let stale = !self.source.contains(WORD) && !self.files.iter().any(|f| f == NEW) && self.files.iter().any(|f| f == GONE);
+                check("stale-before", stale && image_h(self) == KEPT.lock().unwrap().2 && image_h(self) > 1.0, format!("{}", image_h(self)));
+                raw.events.push(f5(true));
+            }
+            4 => {
+                let kept = *KEPT.lock().unwrap();
+                check("document", self.source.contains(WORD), String::new());
+                check("new-file", self.files.iter().any(|f| f == NEW) && self.titles.get(NEW).is_some_and(|t| t == "새 문서"), String::new());
+                check("deleted-file", !self.files.iter().any(|f| f == GONE), String::new());
+                check("image", (image_h(self) - kept.2).abs() > 5.0, format!("{} -> {}", kept.2, image_h(self)));
+                check("place-kept", kept.0 > 3 && self.body_line == Some(kept.0) && !self.editing, format!("{:?} want {}", self.body_line, kept.0));
+                check("folders-kept", self.open_dirs.contains("wiki/plans"), String::new());
+                check("note", self.refreshed.is_some(), String::new());
+                // 누르고 있어서 되풀이된 입력으로는 다시 읽지 않는다
+                self.refreshed = None;
+                raw.events.push(f5(true));
+            }
+            5 => {
+                check("held-key-ignored", self.refreshed.is_none(), String::new());
+                raw.events.push(f5(false));
+                // 저장하지 않은 글이 있을 때
+                self.start_edit();
+            }
+            6 => {
+                self.buffer.push_str("쓰던 글");
+                append(self, "wiki/tips/zz-two.md", "# 둘\n");
+                raw.events.extend([f5(true), f5(false)]);
+            }
+            7 => {
+                let ok = self.editing && self.buffer.ends_with("쓰던 글") && !self.conflict && self.files.iter().any(|f| f == "wiki/tips/zz-two.md");
+                check("unsaved-kept", ok, format!("conflict {}", self.conflict));
+                append(self, DOC, "밖에서 고침\n");
+                raw.events.extend([f5(true), f5(false)]);
+            }
+            8 => {
+                check("unsaved-conflict", self.buffer.ends_with("쓰던 글") && self.conflict, format!("conflict {}", self.conflict));
+                // 고친 것이 없는 편집 화면이면 새 내용을 가져온다
+                self.conflict = false;
+                self.load_current();
+                append(self, DOC, "한 번 더\n");
+                raw.events.extend([f5(true), f5(false)]);
+            }
+            9 => {
+                check("clean-edit", self.editing && self.buffer.ends_with("한 번 더\n") && !self.conflict, String::new());
+                self.perform(Action::ExitEdit);
+                self.find.query = WORD.into();
+                self.find_in_folder();
+                check("hits-before", self.find.hits.len() == 1, format!("{}", self.find.hits.len()));
+                // 목록에서 앞에 오는 문서에 같은 낱말을 넣는다. 다른 검색어를 치던 중이어도 결과의 검색어로 다시 찾는다.
+                append(self, "README.md", &format!("\n{WORD}\n"));
+                self.find.query = "다른 말".into();
+                raw.events.extend([f5(true), f5(false)]);
+            }
+            10 => {
+                let f = &self.find;
+                let sel = f.hits.get(f.hits_sel).map(|h| h.path.as_str());
+                check("hits-refreshed", f.hits.len() == 2 && f.query == "다른 말" && f.hits_query == WORD, format!("{}", f.hits.len()));
+                check("hit-selection-kept", sel == Some(DOC), format!("{sel:?}"));
+                // 창이 떠 있으면 새로고침하지 않는다
+                self.refreshed = None;
+                self.settings_open = true;
+                raw.events.extend([f5(true), f5(false)]);
+            }
+            11 => {
+                check("dialog-ignored", self.refreshed.is_none() && self.settings_open, String::new());
+                self.settings_open = false;
+                if let Ok(p) = std::env::var("MDEDIT_REPORT") {
+                    let _ = std::fs::write(p, OUT.lock().unwrap().join("\n") + "\n");
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Ctrl+Enter 줄바꿈을 실제 키 입력과 같은 이벤트 순서로 점검한다 (MDEDIT_STATE=breakkeys).
     /// 한글은 조합 중인 글자(Preedit)가 다음 키를 누르는 순간 확정(Commit)되고, 그 키가 같은 프레임에 뒤따라 들어온다.
     pub(crate) fn selftest_input(&mut self, raw: &mut egui::RawInput) {
@@ -1065,6 +1195,10 @@ impl Viewer {
             }
             Ok("follow") => {
                 self.follow_script(raw);
+                return;
+            }
+            Ok("refresh") => {
+                self.refresh_script(raw);
                 return;
             }
             Ok("modesync") => {

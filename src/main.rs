@@ -66,6 +66,8 @@ const FOLLOW_LINE: f32 = 28.0;
 const FOLLOW_FLASH: f32 = 0.9;
 /// 화면 맨 위에 보이는 줄을 잴 때 위 가장자리에서 이만큼 안쪽을 본다
 const SYNC_PROBE: f32 = 10.0;
+/// "새로고침했습니다"를 보여 주는 시간
+const REFRESH_NOTE: Duration = Duration::from_secs(2);
 /// 끌어서 줄일 수 있는 이미지의 최소 폭
 const MIN_IMAGE: f32 = 40.0;
 /// svg를 그릴 때 한 변의 최대 픽셀 수
@@ -414,6 +416,10 @@ struct Viewer {
     sync_body: Option<(usize, u8)>,
     /// 마지막으로 브라우저에 넘긴 주소 (점검용)
     web_opened: Option<String>,
+    /// 새로고침을 마친 때 (잠깐 알려 준다)
+    refreshed: Option<Instant>,
+    /// 이미지가 있는 원문 줄마다 마지막으로 그린 크기. 다시 읽는 동안 그만큼 자리를 비워 둔다.
+    image_sizes: HashMap<usize, egui::Vec2>,
     /// 편집 칸의 커서 줄에 맞춰 미리보기를 옮긴다 (설정)
     follow_cursor: bool,
     /// 지난 프레임에 커서가 있던 줄(문서 전체 기준). 문서를 열거나 편집을 시작하면 비운다:
@@ -526,6 +532,8 @@ impl Viewer {
             sync_editor: None,
             sync_body: None,
             web_opened: None,
+            refreshed: None,
+            image_sizes: HashMap::new(),
             follow_cursor,
             follow_line: None,
             follow_pending: false,
@@ -699,6 +707,7 @@ impl Viewer {
         self.edit_line = None;
         self.sync_editor = None;
         self.sync_body = None;
+        self.image_sizes.clear();
         self.notice = None;
         self.check_edit_after_nav();
     }
@@ -770,6 +779,33 @@ impl Viewer {
             .collect();
         self.broken.sort();
         self.broken.dedup();
+    }
+
+    /// 새로고침(F5): 폴더 목록, 지금 문서, 이미지, 폴더 찾기 결과를 모두 새로 읽는다.
+    /// 저장하지 않은 글은 건드리지 않는다. 그 문서가 밖에서도 바뀌었으면 충돌 안내 줄에서 고르게 한다.
+    fn refresh(&mut self, ctx: &egui::Context) {
+        if self.closed {
+            return;
+        }
+        self.last_poll = Instant::now();
+        ctx.forget_all_images();
+        self.rescan();
+        self.rendered_hash = 0;
+        if self.is_dirty() {
+            let on_disk = self.current.as_ref().and_then(|c| std::fs::metadata(self.root.join(c)).and_then(|m| m.modified()).ok());
+            if on_disk != self.mtime {
+                self.conflict = true;
+            }
+        } else {
+            self.load_current();
+        }
+        self.refresh_hits();
+        if self.root.is_dir() {
+            self.refreshed = Some(Instant::now());
+        } else {
+            self.refreshed = None;
+            self.notice = Some((tr("연 폴더를 찾을 수 없습니다", "The open folder cannot be found").into(), true));
+        }
     }
 
     /// 1초마다 파일 목록과 현재 문서가 바뀌었는지 본다.
@@ -1101,6 +1137,10 @@ impl Viewer {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::F3),
             )
         });
+        // 누르고 있는 동안 되풀이되는 입력은 세지 않는다
+        let refresh = ctx.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::F5, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none()))
+        });
         let (rename, back, fwd, dropped) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::F2),
@@ -1140,6 +1180,9 @@ impl Viewer {
                 self.open_target(&p);
             }
             return;
+        }
+        if refresh {
+            self.refresh(ctx);
         }
         if edit {
             self.toggle_edit();
@@ -1501,7 +1544,26 @@ impl Viewer {
         if self.find.query.is_empty() {
             return;
         }
-        let (query, case) = (self.find.query.clone(), self.find.case);
+        self.search_folder(self.find.query.clone(), self.find.case);
+        self.find.hits_open = true;
+        self.find.hits_sel = 0;
+        self.find.hits_scroll = true;
+    }
+
+    /// 열려 있는 결과 칸을 같은 검색어로 다시 찾는다. 선택해 둔 곳이 남아 있으면 그대로 가리킨다.
+    fn refresh_hits(&mut self) {
+        if !self.find.hits_open || self.find.hits_query.is_empty() {
+            return;
+        }
+        let picked = self.find.hits.get(self.find.hits_sel).map(|h| (h.path.clone(), h.offset));
+        self.search_folder(self.find.hits_query.clone(), self.find.hits_case);
+        let f = &mut self.find;
+        let same = picked.and_then(|(path, offset)| f.hits.iter().position(|h| h.path == path && h.offset == offset));
+        f.hits_sel = same.unwrap_or(f.hits_sel.min(f.hits.len().saturating_sub(1)));
+    }
+
+    /// 폴더의 모든 문서에서 찾아 결과를 채운다.
+    fn search_folder(&mut self, query: String, case: bool) {
         let mut hits = Vec::new();
         let mut rows = Vec::new();
         for f in &self.files {
@@ -1530,9 +1592,6 @@ impl Viewer {
         f.rows = rows;
         f.hits_query = query;
         f.hits_case = case;
-        f.hits_open = true;
-        f.hits_sel = 0;
-        f.hits_scroll = true;
     }
 
     /// 결과 칸의 한 곳을 연다: 그 문서로 가서 찾은 자리를 가리킨다.
@@ -2168,6 +2227,11 @@ impl Viewer {
                         ui.close();
                         self.request(Action::CloseFolder);
                     }
+                    if ui.add_enabled(!self.closed, egui::Button::new(tr("새로고침 (F5)", "Refresh (F5)"))).clicked() {
+                        ui.close();
+                        self.refresh(ui.ctx());
+                        self.focus_editor = self.editing;
+                    }
                     ui.separator();
                     if ui.add_enabled(!self.closed, egui::Button::new(tr("가져오기 (프로젝트로 복사)", "Import (copy into project)"))).clicked() {
                         ui.close();
@@ -2202,6 +2266,12 @@ impl Viewer {
                 }
                 if ui.add_enabled(can_fwd, egui::Button::new("→")).on_hover_text(tr("앞으로 (Alt+→)", "Forward (Alt+→)")).clicked() {
                     self.request(Action::History(1));
+                }
+                let tip = tr("새로고침 (F5): 문서, 폴더 목록, 이미지를 새로 읽습니다", "Refresh (F5): reads the document, folder list and images again");
+                if refresh_button(ui, !self.closed).on_hover_text(tip).clicked() {
+                    self.refresh(ui.ctx());
+                    // 편집하던 자리에서 계속 칠 수 있게 한다
+                    self.focus_editor = self.editing;
                 }
                 if self.is_dirty() {
                     ui.label(egui::RichText::new("●").weak()).on_hover_text(tr("저장하지 않은 변경이 있습니다", "Unsaved changes"));
@@ -2255,7 +2325,10 @@ impl Viewer {
                             self.open_find(false);
                         }
                     }
-                    if let Some((n, is_error)) = &self.notice {
+                    if let Some(left) = self.refreshed.and_then(|t| REFRESH_NOTE.checked_sub(t.elapsed())) {
+                        ui.label(egui::RichText::new(tr("새로고침했습니다", "Refreshed")).weak());
+                        ui.ctx().request_repaint_after(left);
+                    } else if let Some((n, is_error)) = &self.notice {
                         if *is_error {
                             ui.colored_label(egui::Color32::from_rgb(0xd0, 0x5a, 0x40), n);
                         } else {
@@ -2803,6 +2876,12 @@ impl Viewer {
         let texture = match ui.ctx().try_load_texture(&uri, egui::TextureOptions::default(), egui::load::SizeHint::default()) {
             Ok(egui::load::TexturePoll::Ready { texture }) => texture,
             Ok(egui::load::TexturePoll::Pending { .. }) => {
+                // 새로고침으로 다시 읽는 중이면 자리를 그대로 두어 화면이 튀지 않게 한다
+                if let Some(&size) = self.image_sizes.get(&img.line) {
+                    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                    ui.put(rect, egui::Spinner::new());
+                    return;
+                }
                 ui.horizontal(|ui| {
                     ui.spinner();
                     note(ui, trf!("이미지를 불러오는 중: {}", "Loading image: {}", img.url));
@@ -2831,6 +2910,7 @@ impl Viewer {
         };
         let dragging = self.resizing.filter(|(line, _)| *line == img.line).map(|(_, s)| s);
         let size = dragging.unwrap_or(base);
+        self.image_sizes.insert(img.line, size);
         // svg는 보여 주는 크기로 다시 그려야 키워도 흐려지지 않는다. 끄는 동안에는 매번 다시 그리지 않는다.
         let texture = if dragging.is_none() && egui::load::has_extension(&uri, "svg") {
             let ppp = ui.ctx().pixels_per_point();
@@ -3608,6 +3688,22 @@ fn show_rows(ui: &mut egui::Ui, rows: &[doc::Row], t: &mut TreeView) {
             }
         }
     }
+}
+
+/// 새로고침 버튼. 둥근 화살표 글자는 한글 글꼴에서 빈 네모로 나와 직접 그린다.
+fn refresh_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
+    let resp = ui.add_enabled(enabled, egui::Button::new("\u{3000}"));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tr("새로고침", "Refresh")));
+    let color = if enabled { ui.style().interact(&resp).text_color() } else { ui.visuals().weak_text_color().gamma_multiply(0.5) };
+    let (c, r) = (resp.rect.center(), 4.8);
+    let at = |deg: f32, r: f32| c + r * egui::Vec2::angled(deg.to_radians());
+    // 오른쪽 위를 비운 원과, 시계 방향으로 도는 끝의 화살촉
+    let (from, to) = (0.0, 295.0);
+    let arc: Vec<egui::Pos2> = (0..=24).map(|k| at(from + (to - from) * k as f32 / 24.0, r)).collect();
+    ui.painter().add(egui::Shape::line(arc, egui::Stroke::new(1.4, color)));
+    let head = vec![at(to - 6.0, r - 3.2), at(to - 6.0, r + 3.2), at(to + 44.0, r)];
+    ui.painter().add(egui::Shape::convex_polygon(head, color, egui::Stroke::NONE));
+    resp
 }
 
 /// 한글을 그리려고 시스템 글꼴(맑은 고딕 등)을 불러온다.
